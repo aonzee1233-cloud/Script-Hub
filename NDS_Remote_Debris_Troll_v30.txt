@@ -1,0 +1,3452 @@
+-- Natural Disaster Survival — Tower Remote Debris Troll Hub v24 (Art Pack 2)
+-- v24: ปลาวาฬใหม่: เพิ่มตา ปาก ครีบหลัง ลูกวาฬว่ายคู่ ฟองน้ำท้ายหาง ตัวลอยขึ้นลงตามคลื่น
+-- v24: ทรงใหม่ 3 แบบ: 🔥 ฟีนิกซ์ | ⛵ เรือใบกลางทะเล | 🌸 ซากุระกลีบร่วง (ปุ่มอยู่ในหมวด "ทรงอาร์ต")
+-- v24: ขยายสิทธิ์: เพดานเศษ 800 | กวาดได้ถึง 10 กอง | พัลส์ 1.5 วิ | ปุ่ม 🌐 กวาดสิทธิ์ทั้งแมพ
+-- v24: ระบบแบ่งชิ้นเป็นหมวด (makeLayout) ทำให้ทรงยังอ่านออกแม้ได้เศษไม่ครบ
+-- Natural Disaster Survival — Tower Remote Debris Troll Hub v22 (Claim Hold Fix: longer pulses, faster re-claim, no ghost-force)
+-- v22: ชดเชยปิงตอนเล็ง | Watchdog 0.12 วิชิงคืนเศษที่หลุดเฉพาะกอง | ชิ้นที่หลุดซ้ำ 3 ครั้งพักไว้ 12 วิ
+-- v22: เป้าออกเซิร์ฟ = สุ่มคนต่อไปให้เอง + กล้องไม่ค้าง | เศษที่ร่วงจะถูกวาปไปชิงสิทธิ์คืนเร็วขึ้น (Diag.lost)
+-- v22: ล้างคอนฟิก v21 เก่าให้อัตโนมัติ (ใช้ไฟล์ v22 ใหม่ + ลบไฟล์เก่าถ้า executor มี delfile)
+-- Natural Disaster Survival — Tower Remote Debris Troll Hub v21 (True Underground Fix)
+-- แก้ปัญหา "ตัวเราลอยอยู่บนหัวเป้าหมาย แทนที่จะมุดอยู่ใต้ดิน" ครบทั้ง 3 สาเหตุ:
+--   1. แก้บั๊กเพดานหลุม (เดิม destroyY + 85 สูงเกินเกาะจนดันตัวขึ้นฟ้าเหนือหัวคน!) -> ปรับเป็น destroyY + 14
+--   2. แก้ Humanoid ดีดตัวขึ้นจากดินทุกเฟรม -> ปิด CanCollide + ปิดสถานะว่ายน้ำ/ลอยน้ำ (Noclip 100%)
+--      บนทุกเฟรม Stepped + Heartbeat และนอนราบ 90 องศาใต้ดินไม่ให้หัวโผล่!
+--   3. ใช้ Raycast เจาะทะลุชั้นตึกหาพื้นเกาะจริง + ล็อคให้ต่ำกว่าเท้าเป้าหมายเสมอ (ไม่ลอยกลางอากาศตามเศษตึกบนดาดฟ้า)
+--   4. แสดงค่าความสูง (เรา Y / เป้า Y) บนแถบสถานะให้เช็คได้ทันที + คงระบบดูดแรง v20 และ 20 ท่าสร้างสรรค์ครบ
+
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser      = game:GetService("VirtualUser")
+local HttpService      = game:GetService("HttpService")
+local StatsService     = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ================= CLEANUP OLD INSTANCE =================
+_G.__NDSRemoteTroll_RunId = (_G.__NDSRemoteTroll_RunId or 0) + 1
+local MY_RUN_ID = _G.__NDSRemoteTroll_RunId
+
+if _G.__NDSRemoteTroll_Conns then
+    for _, c in ipairs(_G.__NDSRemoteTroll_Conns) do
+        pcall(function() c:Disconnect() end)
+    end
+end
+_G.__NDSRemoteTroll_Conns = {}
+
+local function trackConn(conn)
+    if conn then table.insert(_G.__NDSRemoteTroll_Conns, conn) end
+    return conn
+end
+
+-- ================= STATE =================
+local State = {
+    SelectedPlayer     = nil,
+    PlayerFilter       = "",
+    SpectateTarget     = false,
+    AutoNextTarget     = true,    -- เป้าออกเซิร์ฟ -> สุ่มคนต่อไปให้อัตโนมัติ (ตั้ง false ถ้าไม่เอา)
+    AutoGhostClaim     = true,
+    AntiSteal          = true,
+    Carry              = false,   -- v28: หิ้วเศษติดตัวไปเก็บกองอื่น
+    AutoForm           = false,   -- v30: เก็บครบแล้วขึ้นรูปเอง
+    FormAt             = 60,
+    HardClaim          = false,   -- v25: เกาะติดกองเศษเพื่อแย่งสิทธิ์
+    StealthWarp        = true,
+    PermanentVoidCloak = false,
+    UnderOffset        = 7,       -- มุดต่ำกว่าพื้นดิน/เท้าเป้ากี่เมตร (5-8m อยู่ใกล้เศษที่สุด ไม่เสียสิทธิ์ให้เป้า)
+    PulseDuration      = 0.70,    -- เวลาพัลส์ต่อจุด (v22: 0.7 วิ เพราะ 0.34 สั้นไป เซิร์ฟยังส่งสิทธิ์ให้ไม่ทัน)
+    SweepSpots         = 4,       -- จำนวนจุดกองเศษตึกที่กวาดต่อการชิงสิทธิ์ 1 ครั้ง
+    SafeNoFling        = true,
+    SafeMargin         = 8.5,
+    Mode               = "NONE",
+    CanCollideParts    = false,
+    ShowESP            = true,
+    HideYellowESP      = true,    -- ซ่อนกรอบสีเหลืองรกจอ โชว์เฉพาะชิ้นสีเขียวที่ดูดติดแล้ว
+    AutoPruneYellow    = false,   -- ปิดการโละทิ้งอัตโนมัติ เพื่อให้ชิ้นที่จับไว้ค้างอยู่ตลอด
+    NoFallDamage       = true,
+    AntiAFK            = true,
+    HeightOffset       = 0,
+    TargetDist         = 0,
+    Radius             = 11.0,
+    Speed              = 5.5,
+    MaxParts           = 140,
+    ScanRadius         = 2500,
+    SmartSwap          = true,
+    MaxSize            = 24,      -- ดึงเฉพาะชิ้นเล็ก-กลางค่อนเล็ก (ไม่ดูดแผ่นตึกใหญ่)
+    IgnoreGrounded     = false,
+}
+
+local CONFIG_FILE = "NDS_RemoteTroll_v22_Config.json"
+local OLD_CONFIG_FILE = "NDS_RemoteTroll_v21_Config.json"
+local UiReady = false
+local SAVE_KEYS = {
+    "AutoGhostClaim", "AntiSteal", "StealthWarp",
+    "UnderOffset", "PulseDuration", "SweepSpots",
+    "SafeNoFling", "SafeMargin", "CanCollideParts",
+    "ShowESP", "HideYellowESP", "AutoPruneYellow",
+    "NoFallDamage", "AntiAFK", "HeightOffset", "TargetDist", "Radius", "Speed",
+    "MaxParts", "ScanRadius", "SmartSwap", "MaxSize",
+    "IgnoreGrounded", "FormAt",
+}
+
+local function saveConfig()
+    local data = {}
+    for _, k in ipairs(SAVE_KEYS) do
+        data[k] = State[k]
+    end
+    _G.__NDSRemoteTroll_SavedConfig = data
+    if writefile then
+        pcall(function()
+            writefile(CONFIG_FILE, HttpService:JSONEncode(data))
+        end)
+    end
+end
+
+local function loadConfig()
+    local data = nil
+    if isfile and readfile then
+        local ok, raw = pcall(function()
+            if isfile(CONFIG_FILE) then
+                return readfile(CONFIG_FILE)
+            end
+            return nil
+        end)
+        if ok and type(raw) == "string" and #raw > 0 then
+            local okDec, decoded = pcall(function()
+                return HttpService:JSONDecode(raw)
+            end)
+            if okDec and type(decoded) == "table" then
+                data = decoded
+            end
+        end
+    end
+    if not data and type(_G.__NDSRemoteTroll_SavedConfig) == "table" then
+        data = _G.__NDSRemoteTroll_SavedConfig
+    end
+    if data then
+        for _, k in ipairs(SAVE_KEYS) do
+            if data[k] ~= nil and type(data[k]) == type(State[k]) then
+                State[k] = data[k]
+            end
+        end
+    end
+end
+
+-- v22: ล้างคอนฟิกเก่าอัตโนมัติ ไม่ต้องลบเอง
+pcall(function()
+    if delfile and isfile and isfile(OLD_CONFIG_FILE) then
+        delfile(OLD_CONFIG_FILE)
+    end
+end)
+if _G.__NDSRemoteTroll_CfgVer ~= 22 then
+    _G.__NDSRemoteTroll_SavedConfig = nil
+    _G.__NDSRemoteTroll_CfgVer = 22
+end
+
+loadConfig()
+
+local Controlled = {} -- [BasePart] = { att, align, box, origCollide, origProps, born, startPos, moved, halfSize, owned }
+local OrbitAngle = 0
+local MeteorTick = 0
+local Scanning = false
+local ClaimingGhost = false
+local CloakActive = false
+local CloakSavedCF = nil
+local CloakSavedCamCF = nil
+local CloakRoamPos = nil
+local CloakLastPick = 0
+local ActiveHidePos = nil
+local LastDebugY = { me = nil, ref = nil, void = nil }
+local LastTargetPos = nil
+local LastTargetVel = Vector3.zero
+local LastTargetLook = Vector3.new(0, 0, -1)
+local TargetCharConn = nil
+local PeakMoving = 0
+local LastAntiSteal = 0
+local PingLead = 0.06 -- วินาที: ชดเชยดีเลย์เน็ต เพื่อให้เศษไปอยู่ตำแหน่งที่เป้า "อยู่จริงบนเซิร์ฟ" ไม่ใช่ที่เห็นบนจอ
+local Diag = { scan = nil, moving = 0, stuck = 0, lost = 0, dropped = 0, lastTime = 0.35, capped = false }
+
+local Fx = {
+    collideModes = { CAGE = true, LIFT = true, SPIN = true, SANDWICH = true },
+    cageCenter = nil, cageFor = nil,
+    liftBase = nil, liftFor = nil, liftLastRise = nil, liftRise = 0,
+    blacklist = {},
+}
+Fx.hash01 = function(a)
+    local s = math.sin(a * 12.9898) * 43758.5453
+    return s - math.floor(s)
+end
+
+Fx.props = function()
+    if State.Mode == "KILL" then
+        return PhysicalProperties.new(100, 0, 0, 1, 1)
+    end
+    return PhysicalProperties.new(0.01, 0, 0, 0, 0)
+end
+
+local function wantCollide()
+    if State.Mode == "KILL" then
+        return true
+    end
+    if State.SafeNoFling then
+        return false
+    end
+    return State.CanCollideParts or Fx.collideModes[State.Mode] == true
+end
+
+-- ================= HELPERS =================
+local function tweenObj(obj, props, dur)
+    pcall(function()
+        TweenService:Create(obj, TweenInfo.new(dur or 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end)
+end
+
+local function getCharRootPart(char)
+    if not char then return nil end
+    local root = char:FindFirstChild("HumanoidRootPart")
+        or char.PrimaryPart
+        or char:FindFirstChild("UpperTorso")
+        or char:FindFirstChild("Torso")
+        or char:FindFirstChild("Head")
+    if root and root:IsA("BasePart") then
+        return root
+    end
+    return nil
+end
+
+local function getCharRootPos(char)
+    if not char then return nil, nil, Vector3.zero end
+    local root = getCharRootPart(char)
+    if root then
+        return root.Position, root, root.AssemblyLinearVelocity
+    end
+    local ok, piv = pcall(function() return char:GetPivot().Position end)
+    if ok and piv then
+        return piv, nil, Vector3.zero
+    end
+    return nil, nil, Vector3.zero
+end
+
+local function findTargetPlayer()
+    if not State.SelectedPlayer then return nil end
+    local p = Players:FindFirstChild(State.SelectedPlayer)
+    if p and p ~= LocalPlayer then
+        return p
+    end
+    return nil
+end
+
+local function getFocusPos()
+    if State.SelectedPlayer then
+        local target = findTargetPlayer()
+        if target then
+            local char = target.Character or workspace:FindFirstChild(target.Name)
+            local pos, rootPart, vel = getCharRootPos(char)
+            if pos then
+                LastTargetPos = pos
+                LastTargetVel = vel or Vector3.zero
+                if rootPart then
+                    local lv = rootPart.CFrame.LookVector
+                    local flat = Vector3.new(lv.X, 0, lv.Z)
+                    if flat.Magnitude > 0.05 then
+                        LastTargetLook = flat.Unit
+                    end
+                end
+                return pos, "ล็อค: " .. target.Name, rootPart, LastTargetVel
+            end
+            if LastTargetPos then
+                return LastTargetPos, "รอเกิดใหม่: " .. target.Name, nil, Vector3.zero
+            end
+            return nil, "รอตัวละคร: " .. target.Name, nil, Vector3.zero
+        else
+            return nil, "เป้าออกจากเซิร์ฟ: " .. State.SelectedPlayer, nil, Vector3.zero
+        end
+    end
+
+    if CloakActive and CloakSavedCF then
+        local lv = CloakSavedCF.LookVector
+        local flat = Vector3.new(lv.X, 0, lv.Z)
+        if flat.Magnitude > 0.05 then LastTargetLook = flat.Unit end
+        return CloakSavedCF.Position, "ตัวเรา (ซ่อนใต้พื้นเกาะ)", nil, Vector3.zero
+    end
+
+    local myPos, myPart, myVel = getCharRootPos(LocalPlayer.Character)
+    if myPart then
+        local lv = myPart.CFrame.LookVector
+        local flat = Vector3.new(lv.X, 0, lv.Z)
+        if flat.Magnitude > 0.05 then LastTargetLook = flat.Unit end
+    end
+    return myPos, "ตัวเรา (ยังไม่ล็อคเป้า)", myPart, myVel
+end
+
+local function collectAllPlayerPositions()
+    local list = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr == LocalPlayer and CloakActive then
+            -- ข้ามตัวเราที่ซ่อนอยู่ใต้พื้น
+        else
+            local char = plr.Character or workspace:FindFirstChild(plr.Name)
+            local pos = getCharRootPos(char)
+            if pos then
+                list[#list + 1] = pos
+            end
+        end
+    end
+    return list
+end
+
+local function applyPlayerAvoidance(goal, partPos, partHalfSize, playerPositions)
+    local margin = State.SafeMargin + math.min(partHalfSize, 6.0)
+    local safeGoal = goal
+    local nearAnyPlayer = false
+
+    for i = 1, #playerPositions do
+        local pPos = playerPositions[i]
+
+        local gdx = safeGoal.X - pPos.X
+        local gdz = safeGoal.Z - pPos.Z
+        local gdy = safeGoal.Y - pPos.Y
+        local gHoriz = math.sqrt(gdx * gdx + gdz * gdz)
+
+        if gHoriz < margin and gdy > -4.5 and gdy < (margin + 2.5) then
+            nearAnyPlayer = true
+            if gHoriz > 0.25 and gdy < 5.5 then
+                local scale = (margin + 0.8) / gHoriz
+                safeGoal = Vector3.new(pPos.X + gdx * scale, safeGoal.Y, pPos.Z + gdz * scale)
+            else
+                safeGoal = Vector3.new(safeGoal.X, math.max(safeGoal.Y, pPos.Y + margin + 3.0), safeGoal.Z)
+            end
+        end
+
+        local pdx = partPos.X - pPos.X
+        local pdz = partPos.Z - pPos.Z
+        local pdy = partPos.Y - pPos.Y
+        local pHoriz = math.sqrt(pdx * pdx + pdz * pdz)
+
+        if pHoriz < (margin + 2.0) and pdy > -4.5 and pdy < (margin + 2.0) then
+            nearAnyPlayer = true
+            if pHoriz < margin and pdy < (margin + 1.0) then
+                local pushX, pushZ = 0, 0
+                if pHoriz > 0.1 then
+                    pushX = (pdx / pHoriz) * (margin + 1.5 - pHoriz)
+                    pushZ = (pdz / pHoriz) * (margin + 1.5 - pHoriz)
+                end
+                safeGoal = Vector3.new(partPos.X + pushX, math.max(safeGoal.Y, pPos.Y + margin + 4.0), partPos.Z + pushZ)
+            end
+        end
+    end
+
+    return safeGoal, nearAnyPlayer
+end
+
+local function claimNetworkEveryFrame()
+    pcall(function()
+        settings().Physics.AllowSleep = false
+    end)
+    if sethiddenproperty then
+        pcall(sethiddenproperty, LocalPlayer, "SimulationRadius", 1e9)
+        pcall(sethiddenproperty, LocalPlayer, "MaximumSimulationRadius", 1e9)
+    end
+    pcall(function() LocalPlayer.MaximumSimulationRadius = math.huge end)
+    pcall(function() LocalPlayer.SimulationRadius = 1e9 end)
+end
+
+local function syncCameraSubject()
+    local cam = workspace.CurrentCamera
+    if not cam then return end
+    if State.SpectateTarget and State.SelectedPlayer then
+        local target = findTargetPlayer()
+        local char = target and (target.Character or workspace:FindFirstChild(target.Name))
+        local tHum = char and char:FindFirstChildOfClass("Humanoid")
+        if tHum then
+            cam.CameraType = Enum.CameraType.Custom
+            cam.CameraSubject = tHum
+            return
+        end
+    end
+    if CloakActive and CloakSavedCamCF then
+        cam.CameraType = Enum.CameraType.Scriptable
+        cam.CFrame = CloakSavedCamCF
+        return
+    end
+    local myHum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if myHum then
+        cam.CameraType = Enum.CameraType.Custom
+        cam.CameraSubject = myHum
+    end
+end
+
+local function bindTargetRespawn(plr)
+    if TargetCharConn then
+        pcall(function() TargetCharConn:Disconnect() end)
+        TargetCharConn = nil
+    end
+    if plr then
+        TargetCharConn = trackConn(plr.CharacterAdded:Connect(function()
+            task.wait(0.4)
+            if State.SelectedPlayer == plr.Name then
+                syncCameraSubject()
+            end
+        end))
+    end
+end
+
+local function isPlayerPart(part)
+    local m = part:FindFirstAncestorOfClass("Model")
+    while m do
+        if Players:GetPlayerFromCharacter(m) then return true end
+        local up = m.Parent
+        m = up and up:FindFirstAncestorOfClass("Model") or nil
+    end
+    return false
+end
+
+local function rejectReason(part)
+    if not part.Parent then return "gone" end
+    if part.Anchored then return "anchored" end
+    if part.Name == "Baseplate" or part.Name == "Island" then return "anchored" end
+    if part.Size.Magnitude > State.MaxSize then return "big" end
+    if isPlayerPart(part) then return "player" end
+    if part.AssemblyRootPart and part.AssemblyRootPart ~= part then
+        return "welded"
+    end
+    if not State.IgnoreGrounded then
+        local grounded = false
+        pcall(function() grounded = part:IsGrounded() end)
+        if grounded then return "grounded" end
+    end
+    return nil
+end
+
+local function isLooseDebris(part)
+    if not part or not part:IsA("BasePart") then return false end
+    return rejectReason(part) == nil
+end
+
+local function checkPartOwned(part)
+    if isnetworkowner then
+        local ok, res = pcall(isnetworkowner, part)
+        if ok then return res end
+    end
+    return nil
+end
+
+-- ================= DEBRIS ENGINE =================
+local function updateBoxVisual(data, owned)
+    local box = data.box
+    if not box or not box.Parent then return end
+    if not State.ShowESP then
+        box.Visible = false
+        return
+    end
+    if owned then
+        box.Visible = true
+        box.Color3 = Color3.fromRGB(52, 211, 153)
+    else
+        box.Visible = not State.HideYellowESP
+        box.Color3 = Color3.fromRGB(251, 191, 36)
+    end
+end
+
+local function refreshAllESP()
+    for p, data in pairs(Controlled) do
+        if p.Parent then
+            local owned = checkPartOwned(p)
+            if owned == nil then owned = (data.moved == true) end
+            updateBoxVisual(data, owned)
+        end
+    end
+end
+
+local function detachPart(part)
+    local data = Controlled[part]
+    if not data then return end
+    pcall(function()
+        if data.align and data.align.Parent then data.align:Destroy() end
+        if data.att and data.att.Parent then data.att:Destroy() end
+        if data.box and data.box.Parent then data.box:Destroy() end
+        if part and part.Parent then
+            part.CanCollide = data.origCollide
+            part.CustomPhysicalProperties = data.origProps
+        end
+    end)
+    Controlled[part] = nil
+end
+
+local function releaseAllParts()
+    for part, _ in pairs(Controlled) do
+        detachPart(part)
+    end
+    Controlled = {}
+    PeakMoving = 0
+end
+
+local function refreshAllCollisionState()
+    local col = wantCollide()
+    for p, data in pairs(Controlled) do
+        if p and p.Parent then
+            pcall(function()
+                p.CanCollide = col
+                p.CustomPhysicalProperties = Fx.props()
+                data.align.MaxVelocity = State.SafeNoFling and 220 or math.huge
+            end)
+        end
+    end
+end
+
+local function attachPart(part)
+    if Controlled[part] then return end
+    local ok = pcall(function()
+        local origCol = part.CanCollide
+        local origProps = part.CustomPhysicalProperties
+        part.CanCollide = wantCollide()
+        part.CustomPhysicalProperties = Fx.props()
+
+        for _, ch in ipairs(part:GetChildren()) do
+            if ch.Name == "__NDS_Att" or ch.Name == "__NDS_Align" or ch.Name == "__NDS_Box" then
+                ch:Destroy()
+            end
+        end
+
+        local att = Instance.new("Attachment")
+        att.Name = "__NDS_Att"
+        att.Parent = part
+
+        local align = Instance.new("AlignPosition")
+        align.Name = "__NDS_Align"
+        align.Mode = Enum.PositionAlignmentMode.OneAttachment
+        align.Attachment0 = att
+        align.RigidityEnabled = false
+        align.ApplyAtCenterOfMass = true
+        align.MaxForce = math.huge
+        align.MaxVelocity = State.SafeNoFling and 220 or math.huge
+        align.Responsiveness = 200
+        align.Position = part.Position
+        align.Parent = part
+
+        local owned = (checkPartOwned(part) == true)
+        local box = Instance.new("SelectionBox")
+        box.Name = "__NDS_Box"
+        box.Adornee = part
+        box.LineThickness = 0.05
+        box.SurfaceTransparency = 0.85
+        box.Parent = part
+
+        local data = {
+            att = att,
+            align = align,
+            box = box,
+            origCollide = origCol,
+            origProps = origProps,
+            born = os.clock(),
+            startPos = part.Position,
+            moved = owned,
+            owned = owned,
+            lastOwned = owned and os.clock() or 0,
+            halfSize = math.max(part.Size.X, part.Size.Y, part.Size.Z) * 0.5,
+        }
+        updateBoxVisual(data, owned)
+        Controlled[part] = data
+    end)
+    if not ok then
+        Controlled[part] = nil
+    end
+end
+
+local function dropOneStuckPart()
+    local oldestPart, oldestAge = nil, -1
+    local now = os.clock()
+    for p, data in pairs(Controlled) do
+        local owned = checkPartOwned(p)
+        if owned == false then
+            local age = now - (data.born or now)
+            if age > oldestAge then
+                oldestAge = age
+                oldestPart = p
+            end
+        end
+    end
+    if oldestPart then
+        detachPart(oldestPart)
+        Diag.dropped = Diag.dropped + 1
+        return true
+    end
+    return false
+end
+
+local function doScan()
+    local t0 = os.clock()
+
+    for p, expire in pairs(Fx.blacklist) do
+        if t0 >= expire or not p.Parent then Fx.blacklist[p] = nil end
+    end
+
+    local count = 0
+    for p, data in pairs(Controlled) do
+        if not isLooseDebris(p) then
+            detachPart(p)
+        else
+            -- โละชิ้นเหลืองที่ค้างนานเกิน 4.5 วิออก (ถ้ามีชิ้นสีเขียวบินอยู่แล้วหรือจับเต็มโควต้า)
+            local owned = checkPartOwned(p)
+            if State.AutoPruneYellow and owned == false and (not data.moved) and (t0 - (data.lastOwned or 0)) > 15.0 and (t0 - (data.born or t0)) > 15.0 and count >= State.MaxParts * 0.90 then
+                Fx.blacklist[p] = t0 + 1.5
+                detachPart(p)
+                Diag.dropped = Diag.dropped + 1
+            else
+                count = count + 1
+            end
+        end
+    end
+
+    local fpos = getFocusPos() or Vector3.new(0, 0, 0)
+    local radius = State.ScanRadius
+    local limitRadius = radius < 3000
+
+    local diag = { total = 0, anchored = 0, big = 0, player = 0, welded = 0, grounded = 0, gone = 0, far = 0, rest = 0, ok = 0 }
+    local found = {}
+    local all = workspace:GetDescendants()
+    local seen = 0
+    for i = 1, #all do
+        local obj = all[i]
+        if obj:IsA("BasePart") then
+            diag.total = diag.total + 1
+            local why = rejectReason(obj)
+            if not why then
+                local rest = Fx.blacklist[obj]
+                if rest and t0 < rest then
+                    why = "rest"
+                elseif limitRadius and (obj.Position - fpos).Magnitude > radius then
+                    why = "far"
+                end
+            end
+            if why then
+                diag[why] = (diag[why] or 0) + 1
+            else
+                diag.ok = diag.ok + 1
+                if not Controlled[obj] then
+                    found[#found + 1] = obj
+                end
+            end
+            seen = seen + 1
+            if seen % 4000 == 0 then task.wait() end
+        end
+    end
+
+    local ranked = {}
+    for i, p in ipairs(found) do
+        local owned = checkPartOwned(p)
+        ranked[i] = {
+            p = p,
+            d = (p.Position - fpos).Magnitude,
+            owned = (owned == true),
+            ownedRank = (owned == true) and 0 or 1,
+        }
+    end
+    table.sort(ranked, function(a, b)
+        if a.ownedRank ~= b.ownedRank then
+            return a.ownedRank < b.ownedRank
+        end
+        return a.d < b.d
+    end)
+
+    local attached = 0
+    for _, item in ipairs(ranked) do
+        if count >= State.MaxParts then
+            if State.SmartSwap and item.owned and dropOneStuckPart() then
+                count = count - 1
+            else
+                break
+            end
+        end
+        local p = item.p
+        if not Controlled[p] and p.Parent and not p.Anchored then
+            attachPart(p)
+            if Controlled[p] then
+                count = count + 1
+                attached = attached + 1
+                if attached % 30 == 0 then task.wait() end
+            end
+        end
+    end
+
+    Diag.capped = (count >= State.MaxParts)
+    Diag.scan = diag
+    Diag.lastTime = os.clock() - t0
+end
+
+local function scanNDSDebrisFar()
+    if Scanning then return end
+    Scanning = true
+    local ok, err = pcall(doScan)
+    Scanning = false
+    if not ok then warn("[NDS v21] scan error: " .. tostring(err)) end
+end
+
+-- หาจุดที่เศษตึกสีเหลือง (ยังไม่ได้สิทธิ์) กองหนาแน่นที่สุด (Grid Clustering 32x32m)
+-- เพื่อให้วาปมุดไปใต้กองเศษตึกจริงๆ ไม่ใช่วาปไปกลางทะเล!
+local function findHotDebrisClusters(maxSpots)
+    local cells = {}
+    local cellSize = 32
+
+    local function addPartToCell(p, w)
+        w = w or 1
+        local pos = p.Position
+        local cx = math.floor(pos.X / cellSize)
+        local cz = math.floor(pos.Z / cellSize)
+        local key = cx .. ":" .. cz
+        local bucket = cells[key]
+        if not bucket then
+            bucket = { sum = Vector3.zero, count = 0, minY = pos.Y }
+            cells[key] = bucket
+        end
+        bucket.sum = bucket.sum + pos * w
+        bucket.count = bucket.count + w
+        if pos.Y < bucket.minY then bucket.minY = pos.Y end
+    end
+
+    -- 1) นับชิ้นสีเหลืองที่จับไว้ก่อน
+    local unownedCount = 0
+    for p, _ in pairs(Controlled) do
+        if p and p.Parent and not p.Anchored and checkPartOwned(p) == false then
+            local d = Controlled[p]
+            addPartToCell(p, (d and d.everOwned) and 3 or 1)
+            unownedCount = unownedCount + 1
+        end
+    end
+
+    -- 2) ถ้าใน Controlled ยังมีน้อย ให้กวาดชิ้นหลวมใน workspace เพิ่มด้วย
+    if unownedCount < 8 then
+        local all = workspace:GetDescendants()
+        for i = 1, #all do
+            local obj = all[i]
+            if obj:IsA("BasePart") and isLooseDebris(obj) and checkPartOwned(obj) == false then
+                addPartToCell(obj)
+            end
+        end
+    end
+
+    local ranked = {}
+    for _, b in pairs(cells) do
+        local center = b.sum / b.count
+        -- ใช้ minY เป็นฐานเพื่อให้จุดมุดอยู่ใต้พื้นของกองเศษตึกนั้นพอดี
+        table.insert(ranked, { pos = Vector3.new(center.X, b.minY, center.Z), count = b.count })
+    end
+    table.sort(ranked, function(a, b) return a.count > b.count end)
+
+    local spots = {}
+    for i = 1, math.min(#ranked, maxSpots or 2) do
+        spots[#spots + 1] = ranked[i].pos
+    end
+    return spots
+end
+
+local BLOCKED_STATES = {
+    Enum.HumanoidStateType.Swimming,
+    Enum.HumanoidStateType.Climbing,
+    Enum.HumanoidStateType.Jumping,
+    Enum.HumanoidStateType.GettingUp,
+    Enum.HumanoidStateType.FallingDown,
+    Enum.HumanoidStateType.Seated,
+}
+
+local function setHumanoidUndergroundStates(hum, underground)
+    if not hum or not hum.Parent then return end
+    for _, st in ipairs(BLOCKED_STATES) do
+        pcall(function() hum:SetStateEnabled(st, not underground) end)
+    end
+    pcall(function() hum.PlatformStand = underground end)
+end
+
+-- ล็อคตัวละครไว้ใต้ดินทุกเฟรม (Noclip + กันน้ำดันลอย + นอนราบ 90 องศา ไม่ให้โดนดินดีดขึ้นบนหัว!)
+local function enforceUndergroundLock(hidePt)
+    if not hidePt then return end
+    local myChar = LocalPlayer.Character
+    if not myChar then return end
+    local myHRP = myChar:FindFirstChild("HumanoidRootPart")
+    local myHum = myChar:FindFirstChildOfClass("Humanoid")
+    if not myHRP or not myHRP.Parent then return end
+
+    for _, part in ipairs(myChar:GetDescendants()) do
+        if part:IsA("BasePart") then
+            part.CanCollide = false
+        end
+    end
+    if myHum then
+        pcall(function() myHum.PlatformStand = true end)
+    end
+    myHRP.AssemblyLinearVelocity = Vector3.zero
+    myHRP.AssemblyAngularVelocity = Vector3.zero
+    -- นอนราบ 90 องศา เพื่อให้ตัวบางที่สุดและไม่โผล่หัวทะลุพื้น
+    myHRP.CFrame = CFrame.new(hidePt) * CFrame.Angles(math.rad(90), 0, 0)
+end
+
+-- ยิง Raycast ลงด้านล่างเพื่อหาพื้นดิน/พื้นเกาะจริง (เจาะข้ามพื้นตึกบางๆ เพื่อไม่ให้ไปลอยกลางตึกเหนือหัวคน)
+local function findTrueGroundY(pos)
+    local exclude = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr.Character then exclude[#exclude + 1] = plr.Character end
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = exclude
+    params.IgnoreWater = true
+
+    local origin = Vector3.new(pos.X, pos.Y + 3, pos.Z)
+    local lowestSolidY = pos.Y
+
+    for _ = 1, 5 do
+        local res = workspace:Raycast(origin, Vector3.new(0, -180, 0), params)
+        if not res or not res.Instance then break end
+        local hit = res.Instance
+        local isTerrain = (hit == workspace.Terrain)
+        local isSolidAnchored = isTerrain or (hit:IsA("BasePart") and hit.Anchored)
+
+        if isSolidAnchored then
+            lowestSolidY = math.min(lowestSolidY, res.Position.Y)
+            -- ถ้าเป็นพื้นดิน/Terrain หรือแผ่นหนา >= 8m แสดงว่าถึงพื้นเกาะจริงแล้ว
+            if isTerrain or (hit:IsA("BasePart") and hit.Size.Y >= 8) then
+                break
+            end
+        end
+
+        -- ทะลุแผ่นบาง/ชิ้นหลวมลงไปเช็คชั้นล่างต่อ
+        exclude[#exclude + 1] = hit
+        params.FilterDescendantsInstances = exclude
+        origin = res.Position - Vector3.new(0, 1.5, 0)
+    end
+
+    return lowestSolidY
+end
+
+-- คำนวณจุดมุดใต้ดินจริง: ต่ำกว่าทั้งพื้นเกาะและเท้าเป้าหมายเสมอ + แก้เพดานหลุมไม่ให้ดันขึ้นฟ้า
+local function makeUnderDebrisPoint(pos)
+    local destroyY = -500
+    pcall(function() destroyY = workspace.FallenPartsDestroyHeight end)
+    local safeFloorY = destroyY + 14
+
+    -- v25: โหมดแย่งสิทธิ์ ไปอยู่ชิดกองเศษเลย ไม่มุดลงใต้เกาะ
+    if State.HardClaim then
+        return Vector3.new(pos.X, math.max(pos.Y - 2, safeFloorY), pos.Z)
+    end
+
+    local refY = findTrueGroundY(pos)
+    refY = math.min(refY, pos.Y)
+
+    -- ถ้ามีเป้าหมายอยู่ใกล้ๆ ให้บังคับต่ำกว่าเท้าเป้าหมายด้วยเสมอ (ป้องกันกรณีเศษตึกอยู่บนดาดฟ้า)
+    local focusPos = getFocusPos()
+    if focusPos then
+        local horiz = Vector3.new(pos.X - focusPos.X, 0, pos.Z - focusPos.Z).Magnitude
+        if horiz < 140 then
+            refY = math.min(refY, focusPos.Y - 3.0)
+        end
+    end
+
+    local offset = math.clamp(State.UnderOffset or 7, 5, 90)
+    local desiredY = refY - offset
+    local hideY = math.max(desiredY, safeFloorY)
+
+    -- กันพลาดกรณีแมพแปลกที่ destroyY อยู่สูง: อย่างน้อยต้องต่ำกว่าเท้าเป้าหมายเสมอถ้ายังไม่ถึง destroyY + 4
+    if hideY > refY - 5 and (refY - 8) > (destroyY + 4) then
+        hideY = refY - 8
+    end
+
+    LastDebugY.me = math.floor(hideY + 0.5)
+    LastDebugY.ref = math.floor(refY + 0.5)
+    LastDebugY.void = math.floor(destroyY + 0.5)
+
+    return Vector3.new(pos.X, hideY, pos.Z)
+end
+
+local function setPermanentVoidCloak(enable)
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    local cam = workspace.CurrentCamera
+
+    if enable then
+        if CloakActive then return end
+        if not myHRP then return end
+        CloakSavedCF = myHRP.CFrame
+        CloakSavedCamCF = cam and cam.CFrame
+        CloakRoamPos = nil
+        CloakLastPick = 0
+        CloakActive = true
+        setHumanoidUndergroundStates(myHum, true)
+        local focusPos = getFocusPos() or myHRP.Position
+        ActiveHidePos = makeUnderDebrisPoint(focusPos)
+        enforceUndergroundLock(ActiveHidePos)
+        syncCameraSubject()
+    else
+        if not CloakActive then return end
+        CloakActive = false
+        CloakRoamPos = nil
+        ActiveHidePos = nil
+        setHumanoidUndergroundStates(myHum, false)
+        if myHRP and myHRP.Parent and CloakSavedCF then
+            myHRP.AssemblyLinearVelocity = Vector3.zero
+            myHRP.AssemblyAngularVelocity = Vector3.zero
+            myHRP.CFrame = CloakSavedCF
+        end
+        if myChar then
+            for _, part in ipairs(myChar:GetDescendants()) do
+                if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+                    pcall(function() part.CanCollide = true end)
+                end
+            end
+        end
+        CloakSavedCF = nil
+        CloakSavedCamCF = nil
+        syncCameraSubject()
+    end
+end
+
+-- ระบบกวาดชิงสิทธิ์: มุดใต้ดินจริง (Noclip ทุกเฟรมไม่ดีดขึ้นหัว) ค้างจุดละ 0.24 วิ
+local function ghostClaimOwnership(onDone, forceAllSpots, spotLimit, wideSpots)
+    if CloakActive then
+        local spots = findHotDebrisClusters(1)
+        if spots[1] then
+            CloakRoamPos = spots[1]
+            CloakLastPick = os.clock()
+        end
+        scanNDSDebrisFar()
+        if onDone then onDone("เลื้อยใต้ดินไปใต้กองเศษตึกแล้ว") end
+        return
+    end
+    if ClaimingGhost then return end
+    local tPos = getFocusPos()
+    local myChar = LocalPlayer.Character
+    local myHRP = myChar and myChar:FindFirstChild("HumanoidRootPart")
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    if not myHRP then
+        if onDone then onDone("ไม่พบตัวละคร") end
+        return
+    end
+
+    ClaimingGhost = true
+    task.spawn(function()
+        local savedCF = myHRP.CFrame
+        local savedCols = {}
+
+        for _, part in ipairs(myChar:GetDescendants()) do
+            if part:IsA("BasePart") then
+                savedCols[part] = part.CanCollide
+                part.CanCollide = false
+            end
+        end
+
+        local cam = workspace.CurrentCamera
+        local lockCam = State.StealthWarp and (not State.SpectateTarget) and cam
+        local savedCamCF = cam and cam.CFrame
+        if lockCam then
+            cam.CameraType = Enum.CameraType.Scriptable
+            cam.CFrame = savedCamCF
+        end
+
+        setHumanoidUndergroundStates(myHum, true)
+
+        local spotCount = forceAllSpots and math.max(State.SweepSpots, 3) or State.SweepSpots
+        if wideSpots then spotCount = math.max(spotCount, wideSpots) end
+        if spotLimit then spotCount = math.min(spotCount, spotLimit) end
+        local spots = findHotDebrisClusters(spotCount)
+        if tPos then
+            spots[#spots + 1] = tPos
+        end
+
+        local pulse = math.clamp(State.PulseDuration or 0.70, 0.08, 1.5)
+        for sIdx = 1, #spots do
+            local targetSpot = spots[sIdx]
+            local warpPos = State.StealthWarp and makeUnderDebrisPoint(targetSpot) or (targetSpot + Vector3.new(0, 6, 0))
+            ActiveHidePos = warpPos
+            local thisPulse = (sIdx == #spots) and (pulse * 1.6) or pulse
+            local tEnd = os.clock() + thisPulse
+            while os.clock() < tEnd do
+                claimNetworkEveryFrame()
+                enforceUndergroundLock(warpPos)
+                if lockCam and cam then
+                    cam.CFrame = savedCamCF
+                end
+                RunService.Heartbeat:Wait()
+            end
+        end
+
+        ActiveHidePos = nil
+        setHumanoidUndergroundStates(myHum, false)
+        if myHRP and myHRP.Parent then
+            myHRP.AssemblyLinearVelocity = Vector3.zero
+            myHRP.AssemblyAngularVelocity = Vector3.zero
+            myHRP.CFrame = savedCF
+        end
+        if lockCam then
+            syncCameraSubject()
+        end
+
+        for part, col in pairs(savedCols) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = col end)
+            end
+        end
+
+        ClaimingGhost = false
+        PeakMoving = 0
+        scanNDSDebrisFar()
+        if onDone then onDone("มุดใต้ดินกวาดชิงสิทธิ์ " .. tostring(#spots) .. " จุดแล้ว") end
+    end)
+end
+
+local function updateOwnStats()
+    local moving, stuck, lost = 0, 0, 0
+    for p, data in pairs(Controlled) do
+        if p.Parent then
+            if (p.Position - data.startPos).Magnitude > 1.2 then data.moved = true end
+
+            local owned = checkPartOwned(p)
+            if owned == nil then owned = (data.moved == true) end
+            data.owned = owned
+            local nowS = os.clock()
+
+            if owned then
+                data.everOwned = true
+                data.wasOwned = true
+                data.unownedSince = nil
+            else
+                data.unownedSince = data.unownedSince or nowS
+                -- นับว่า "หลุดจริง" เมื่อไม่ใช่เจ้าของต่อเนื่อง 0.4 วิ (กันสัญญาณกระพริบ)
+                if data.wasOwned and (nowS - data.unownedSince) >= 0.4 then
+                    data.wasOwned = false
+                    data.lostCount = (data.lostCount or 0) + 1
+                end
+            end
+
+            if (not State.HardClaim) and (not owned) and (data.lostCount or 0) >= 3 then
+                -- ชิ้นนี้หลุดซ้ำ 3 ครั้ง = เซิร์ฟไม่ยอมให้ถือ พักไว้ 12 วิ แล้วไปเน้นชิ้นที่ถือติดจริง
+                Fx.blacklist[p] = nowS + 12
+                detachPart(p)
+                Diag.dropped = Diag.dropped + 1
+            else
+                updateBoxVisual(data, owned)
+                if owned then
+                    moving = moving + 1
+                else
+                    stuck = stuck + 1
+                    if data.everOwned then lost = lost + 1 end
+                end
+            end
+        end
+    end
+    Diag.moving, Diag.stuck, Diag.lost = moving, stuck, lost
+
+    if moving > PeakMoving then
+        PeakMoving = moving
+    end
+
+    if State.AntiSteal and State.Mode ~= "NONE" and not ClaimingGhost and not CloakActive then
+        local now = os.clock()
+        if PeakMoving >= 8 and moving < (PeakMoving * 0.60) and (now - LastAntiSteal) >= 2.0 then
+            LastAntiSteal = now
+            PeakMoving = moving
+            ghostClaimOwnership()
+        end
+    end
+end
+
+local function applyNoFallDamage()
+    if not State.NoFallDamage then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    local fds = char:FindFirstChild("FallDamageScript")
+    if fds then
+        pcall(function() fds.Disabled = true end)
+    end
+end
+
+trackConn(LocalPlayer.Idled:Connect(function()
+    if State.AntiAFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- ================= UI (NDS TOWER REMOTE HUB v20) =================
+local function safeParentGui(gui)
+    local targets = {}
+    pcall(function() if gethui then local h = gethui(); if h then table.insert(targets, h) end end end)
+    pcall(function() local cg = game:GetService("CoreGui"); if cg then table.insert(targets, cg) end end)
+    pcall(function() local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 5); if pg then table.insert(targets, pg) end end)
+    for _, parent in ipairs(targets) do
+        pcall(function()
+            for _, oldName in ipairs({
+                "NDS_RemoteTroll_v7", "NDS_RemoteTroll_v8", "NDS_RemoteTroll_v9", "NDS_RemoteTroll_v10",
+                "NDS_RemoteTroll_v11", "NDS_RemoteTroll_v12", "NDS_RemoteTroll_v12_1", "NDS_RemoteTroll_v13",
+                "NDS_RemoteTroll_v14", "NDS_RemoteTroll_v15", "NDS_RemoteTroll_v16", "NDS_RemoteTroll_v17",
+                "NDS_RemoteTroll_v18", "NDS_RemoteTroll_v19", "NDS_RemoteTroll_v20", "NDS_RemoteTroll_v21"
+            }) do
+                local old = parent:FindFirstChild(oldName)
+                if old then old:Destroy() end
+            end
+        end)
+    end
+    for _, parent in ipairs(targets) do
+        local ok = pcall(function() gui.Parent = parent end)
+        if ok and gui.Parent == parent then return true end
+    end
+    return false
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "NDS_RemoteTroll_v21"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.DisplayOrder = 9999
+ScreenGui.IgnoreGuiInset = false
+safeParentGui(ScreenGui)
+
+local C = {
+    Bg         = Color3.fromRGB(13, 15, 23),
+    Surface    = Color3.fromRGB(21, 24, 36),
+    SurfaceAlt = Color3.fromRGB(30, 34, 50),
+    Header     = Color3.fromRGB(17, 20, 31),
+    Stroke     = Color3.fromRGB(54, 61, 88),
+    Text       = Color3.fromRGB(244, 246, 255),
+    SubText    = Color3.fromRGB(148, 156, 184),
+    Cyan       = Color3.fromRGB(34, 211, 238),
+    Violet     = Color3.fromRGB(168, 85, 247),
+    Pink       = Color3.fromRGB(236, 72, 153),
+    Amber      = Color3.fromRGB(251, 191, 36),
+    Green      = Color3.fromRGB(52, 211, 153),
+    Red        = Color3.fromRGB(244, 63, 94),
+    Blue       = Color3.fromRGB(96, 165, 250),
+    SwitchOff  = Color3.fromRGB(55, 60, 82),
+}
+
+local function addCorner(p, r) local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, r or 10); c.Parent = p; return c end
+local function addStroke(p, col, th, trans) local s = Instance.new("UIStroke"); s.Color = col or C.Stroke; s.Thickness = th or 1; s.Transparency = trans or 0; s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border; s.Parent = p; return s end
+local function addPad(p, t, b, l, r) local pad = Instance.new("UIPadding"); pad.PaddingTop = UDim.new(0, t or 0); pad.PaddingBottom = UDim.new(0, b or 0); pad.PaddingLeft = UDim.new(0, l or 0); pad.PaddingRight = UDim.new(0, r or 0); pad.Parent = p; return pad end
+
+local function makeDraggable(handle, target)
+    local dragging, dragInput, dragStart, startPos
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; dragStart = input.Position; startPos = target.Position
+            input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+        end
+    end)
+    handle.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then dragInput = input end
+    end)
+    trackConn(UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local d = input.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end))
+end
+
+local FloatBtn = Instance.new("TextButton")
+FloatBtn.Size = UDim2.new(0, 88, 0, 36)
+FloatBtn.Position = UDim2.new(0, 14, 0.22, 0)
+FloatBtn.BackgroundColor3 = C.Surface
+FloatBtn.Text = ""
+FloatBtn.AutoButtonColor = false
+FloatBtn.Parent = ScreenGui
+addCorner(FloatBtn, 18)
+local FloatStroke = addStroke(FloatBtn, C.Green, 1.5, 0.15)
+makeDraggable(FloatBtn, FloatBtn)
+
+local FloatDot = Instance.new("Frame")
+FloatDot.Size = UDim2.new(0, 9, 0, 9)
+FloatDot.Position = UDim2.new(0, 12, 0.5, -4)
+FloatDot.BackgroundColor3 = C.SubText
+FloatDot.BorderSizePixel = 0
+FloatDot.Parent = FloatBtn
+addCorner(FloatDot, 5)
+
+local FloatTxt = Instance.new("TextLabel")
+FloatTxt.Size = UDim2.new(1, -26, 1, 0)
+FloatTxt.Position = UDim2.new(0, 24, 0, 0)
+FloatTxt.BackgroundTransparency = 1
+FloatTxt.Text = "NDS v21"
+FloatTxt.TextColor3 = C.Text
+FloatTxt.Font = Enum.Font.GothamBold
+FloatTxt.TextSize = 11
+FloatTxt.TextXAlignment = Enum.TextXAlignment.Left
+FloatTxt.Parent = FloatBtn
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 368, 0, 444)
+Main.Position = UDim2.new(0.5, -184, 0.5, -222)
+Main.BackgroundColor3 = C.Bg
+Main.BorderSizePixel = 0
+Main.ClipsDescendants = true
+Main.Visible = true
+Main.Parent = ScreenGui
+addCorner(Main, 14)
+addStroke(Main, C.Stroke, 1.2, 0.2)
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 2)
+TopBar.BackgroundColor3 = C.Green
+TopBar.BorderSizePixel = 0
+TopBar.Parent = Main
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.Position = UDim2.new(0, 0, 0, 2)
+Header.BackgroundColor3 = C.Header
+Header.BorderSizePixel = 0
+Header.Parent = Main
+makeDraggable(Header, Main)
+
+local TitleLbl = Instance.new("TextLabel")
+TitleLbl.Size = UDim2.new(1, -90, 0, 18)
+TitleLbl.Position = UDim2.new(0, 14, 0, 5)
+TitleLbl.BackgroundTransparency = 1
+TitleLbl.Text = "NDS Tower Remote v21 (Underground Fix)"
+TitleLbl.TextColor3 = C.Text
+TitleLbl.Font = Enum.Font.GothamBold
+TitleLbl.TextSize = 13
+TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
+TitleLbl.Parent = Header
+
+local SubLbl = Instance.new("TextLabel")
+SubLbl.Size = UDim2.new(1, -90, 0, 14)
+SubLbl.Position = UDim2.new(0, 14, 0, 22)
+SubLbl.BackgroundTransparency = 1
+SubLbl.Text = "แก้ลอยบนหัว (Noclip ใต้ดินแท้) • ดูดแรง • 20 ท่า"
+SubLbl.TextColor3 = C.Green
+SubLbl.Font = Enum.Font.GothamMedium
+SubLbl.TextSize = 10
+SubLbl.TextXAlignment = Enum.TextXAlignment.Left
+SubLbl.Parent = Header
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 28, 0, 28)
+MinBtn.Position = UDim2.new(1, -38, 0.5, -14)
+MinBtn.BackgroundColor3 = C.SurfaceAlt
+MinBtn.Text = "–"
+MinBtn.TextColor3 = C.SubText
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 16
+MinBtn.Parent = Header
+addCorner(MinBtn, 8)
+
+FloatBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+MinBtn.MouseButton1Click:Connect(function() Main.Visible = false end)
+
+local StatusCard = Instance.new("Frame")
+StatusCard.Size = UDim2.new(1, -20, 0, 52)
+StatusCard.Position = UDim2.new(0, 10, 0, 48)
+StatusCard.BackgroundColor3 = C.Surface
+StatusCard.Parent = Main
+addCorner(StatusCard, 9)
+addStroke(StatusCard, C.Stroke, 1, 0.45)
+
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, -16, 1, 0)
+StatusLbl.Position = UDim2.new(0, 8, 0, 0)
+StatusLbl.BackgroundTransparency = 1
+StatusLbl.Text = "สแตนด์บาย | เป้า: ตัวเรา"
+StatusLbl.TextColor3 = C.Cyan
+StatusLbl.Font = Enum.Font.GothamBold
+StatusLbl.TextSize = 9
+StatusLbl.TextWrapped = true
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+StatusLbl.Parent = StatusCard
+
+local function countParts()
+    local n = 0
+    for _ in pairs(Controlled) do n = n + 1 end
+    return n
+end
+
+local function refreshStatus(extra)
+    local _, focusName = getFocusPos()
+    local c = countParts()
+    local active = (State.Mode ~= "NONE")
+    local tag = CloakActive and "[ผีใต้พื้น ON]" or (State.SafeNoFling and "[กันชน ON]" or "[โหมดชน]")
+    local modeTxt = active
+        and string.format("%s %s | บิน(เขียว) %d | รอ(เหลือง) %d | จับ %d/%d", tag, State.Mode, Diag.moving, Diag.stuck, c, State.MaxParts)
+        or (tag .. " สแตนด์บาย")
+    local text = string.format(" %s | %s%s", modeTxt, focusName, extra and (" (" .. extra .. ")") or "")
+    local s = Diag.scan
+    local yInfo = ""
+    if (CloakActive or ClaimingGhost) and LastDebugY.me and LastDebugY.ref then
+        yInfo = string.format(" | เราY:%d ใต้พื้นY:%d", LastDebugY.me, LastDebugY.ref)
+    end
+    local myHRP = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if State.HardClaim and myHRP then
+        local near, best = 0, math.huge
+        for p in pairs(Controlled) do
+            if p.Parent then
+                local d = (p.Position - myHRP.Position).Magnitude
+                best = math.min(best, d)
+                if d <= 30 then near = near + 1 end
+            end
+        end
+        yInfo = " | ⚔️ ON"
+        if best < math.huge then
+            yInfo = yInfo .. string.format(" ใกล้สุด %d | ใน30: %d", math.floor(best), near)
+        end
+    end
+    if active and s then
+        text = text .. string.format("\n สแกน %d | ผ่าน %d | โละ %d%s",
+            s.total, s.ok, Diag.dropped, yInfo)
+    elseif yInfo ~= "" then
+        text = text .. "\n" .. yInfo
+    end
+    if active and State.SelectedPlayer and not CloakActive then
+        text = text .. "\n ⚠️ เปิด 'ผีมุดใต้ดินถาวร' ด้านล่างเพื่อให้เศษค้างยาวๆ ไม่ตก!"
+    end
+    if State.AutoForm and active then
+        text = text .. string.format(" | 🤖 %s %d/%d", State.Carry and "เก็บ" or "ขึ้นรูป", Diag.moving, State.FormAt)
+    end
+    if not active and Fx.count then
+        text = text .. string.format("\n เศษในแมพ %d | เขียว %d | เหลือง %d",
+            Fx.count.total, Fx.count.mine, Fx.count.total - Fx.count.mine)
+    end
+    StatusLbl.Text = text
+    FloatDot.BackgroundColor3 = (Diag.moving > 0) and C.Green or (active and C.Amber or C.SubText)
+    FloatStroke.Color = CloakActive and C.Violet or (State.SafeNoFling and C.Green or C.Red)
+end
+
+local TabBar = Instance.new("Frame")
+TabBar.Size = UDim2.new(1, -20, 0, 32)
+TabBar.Position = UDim2.new(0, 10, 0, 106)
+TabBar.BackgroundColor3 = C.Surface
+TabBar.Parent = Main
+addCorner(TabBar, 9)
+addStroke(TabBar, C.Stroke, 1, 0.5)
+
+local TabLayout = Instance.new("UIListLayout", TabBar)
+TabLayout.FillDirection = Enum.FillDirection.Horizontal
+TabLayout.Padding = UDim.new(0, 4)
+TabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+TabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+local Body = Instance.new("Frame")
+Body.Size = UDim2.new(1, -20, 1, -150)
+Body.Position = UDim2.new(0, 10, 0, 144)
+Body.BackgroundTransparency = 1
+Body.Parent = Main
+
+local Pages, TabBtns = {}, {}
+local function createTab(id, title)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.32, 0, 0, 24)
+    btn.BackgroundColor3 = C.Surface
+    btn.TextColor3 = C.SubText
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 11
+    btn.Text = title
+    btn.AutoButtonColor = false
+    btn.Parent = TabBar
+    addCorner(btn, 7)
+
+    local page = Instance.new("ScrollingFrame")
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.ScrollBarThickness = 3
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Parent = Body
+    addPad(page, 2, 12, 1, 4)
+
+    local layout = Instance.new("UIListLayout", page)
+    layout.Padding = UDim.new(0, 7)
+    layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+    Pages[id] = page
+    TabBtns[id] = btn
+    return page, btn
+end
+
+local function switchTab(id)
+    for k, p in pairs(Pages) do
+        local act = (k == id)
+        p.Visible = act
+        tweenObj(TabBtns[k], {
+            BackgroundColor3 = act and C.Cyan or C.Surface,
+            TextColor3 = act and C.Bg or C.SubText,
+        }, 0.14)
+    end
+end
+
+local PageRemote  = createTab("Remote",  "สั่งจากหอ")
+local PagePlayers = createTab("Players", "รายชื่อคน")
+local PageTune    = createTab("Tune",    "ตั้งค่า")
+
+TabBtns.Remote.MouseButton1Click:Connect(function() switchTab("Remote") end)
+TabBtns.Players.MouseButton1Click:Connect(function() switchTab("Players") end)
+TabBtns.Tune.MouseButton1Click:Connect(function() switchTab("Tune") end)
+
+local function addSection(parent, txt, col)
+    local l = Instance.new("TextLabel")
+    l.Size = UDim2.new(1, -2, 0, 16)
+    l.BackgroundTransparency = 1
+    l.Text = txt
+    l.TextColor3 = col or C.SubText
+    l.Font = Enum.Font.GothamBold
+    l.TextSize = 10
+    l.TextXAlignment = Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
+end
+
+local function addSwitch(parent, title, sub, initVal, col, isHero, cb)
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(1, -2, 0, isHero and 50 or 44)
+    card.BackgroundColor3 = isHero and C.SurfaceAlt or C.Surface
+    card.Text = ""
+    card.AutoButtonColor = false
+    card.Parent = parent
+    addCorner(card, 10)
+    local stStroke = addStroke(card, initVal and (col or C.Green) or C.Stroke, isHero and 1.2 or 1, initVal and 0.25 or 0.5)
+
+    local t1 = Instance.new("TextLabel")
+    t1.Size = UDim2.new(1, -72, 0, 18)
+    t1.Position = UDim2.new(0, 12, 0, isHero and 7 or 5)
+    t1.BackgroundTransparency = 1
+    t1.Text = title
+    t1.TextColor3 = C.Text
+    t1.Font = Enum.Font.GothamBold
+    t1.TextSize = 11
+    t1.TextXAlignment = Enum.TextXAlignment.Left
+    t1.TextTruncate = Enum.TextTruncate.AtEnd
+    t1.Parent = card
+
+    local t2 = Instance.new("TextLabel")
+    t2.Size = UDim2.new(1, -72, 0, 14)
+    t2.Position = UDim2.new(0, 12, 0, isHero and 26 or 23)
+    t2.BackgroundTransparency = 1
+    t2.Text = sub
+    t2.TextColor3 = C.SubText
+    t2.Font = Enum.Font.GothamMedium
+    t2.TextSize = 10
+    t2.TextXAlignment = Enum.TextXAlignment.Left
+    t2.TextTruncate = Enum.TextTruncate.AtEnd
+    t2.Parent = card
+
+    local pill = Instance.new("Frame")
+    pill.Size = UDim2.new(0, 44, 0, 24)
+    pill.Position = UDim2.new(1, -56, 0.5, -12)
+    pill.BackgroundColor3 = initVal and (col or C.Green) or C.SwitchOff
+    pill.BorderSizePixel = 0
+    pill.Parent = card
+    addCorner(pill, 12)
+
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 18, 0, 18)
+    knob.Position = initVal and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.BorderSizePixel = 0
+    knob.Parent = pill
+    addCorner(knob, 9)
+
+    local st = initVal
+    local function setState(nv, silent)
+        st = nv
+        local cAct = col or C.Green
+        tweenObj(pill, { BackgroundColor3 = st and cAct or C.SwitchOff }, 0.15)
+        tweenObj(knob, { Position = st and UDim2.new(1, -21, 0.5, -9) or UDim2.new(0, 3, 0.5, -9) }, 0.15)
+        tweenObj(stStroke, { Color = st and cAct or C.Stroke, Transparency = st and 0.2 or 0.5 }, 0.15)
+        if not silent and cb then cb(st); if UiReady then saveConfig() end end
+    end
+
+    card.MouseButton1Click:Connect(function() setState(not st, false) end)
+    return card, setState
+end
+
+local function addStepper(parent, title, initVal, step, minV, maxV, suffix, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -2, 0, 36)
+    row.BackgroundColor3 = C.Surface
+    row.Parent = parent
+    addCorner(row, 9)
+    addStroke(row, C.Stroke, 1, 0.5)
+
+    local val = initVal
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.56, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = C.Text
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Text = title
+    lbl.Parent = row
+
+    local badge = Instance.new("TextLabel")
+    badge.Size = UDim2.new(0, 52, 0, 22)
+    badge.Position = UDim2.new(1, -124, 0.5, -11)
+    badge.BackgroundColor3 = C.Bg
+    badge.TextColor3 = C.Cyan
+    badge.Font = Enum.Font.GothamBold
+    badge.TextSize = 11
+    badge.Parent = row
+    addCorner(badge, 6)
+
+    local function setV(nv)
+        val = math.clamp(math.floor(nv * 1000 + 0.5) / 1000, minV, maxV)
+        badge.Text = (step < 0.1 and string.format("%.2f", val) or string.format("%.1f", val)) .. (suffix or "")
+        if cb then cb(val) end
+        if UiReady then saveConfig() end
+    end
+
+    local m = Instance.new("TextButton")
+    m.Size = UDim2.new(0, 28, 0, 24)
+    m.Position = UDim2.new(1, -66, 0.5, -12)
+    m.BackgroundColor3 = C.SurfaceAlt
+    m.Text = "-"
+    m.TextColor3 = C.Text
+    m.Font = Enum.Font.GothamBold
+    m.TextSize = 14
+    m.Parent = row
+    addCorner(m, 6)
+
+    local p = Instance.new("TextButton")
+    p.Size = UDim2.new(0, 28, 0, 24)
+    p.Position = UDim2.new(1, -34, 0.5, -12)
+    p.BackgroundColor3 = C.SurfaceAlt
+    p.Text = "+"
+    p.TextColor3 = C.Text
+    p.Font = Enum.Font.GothamBold
+    p.TextSize = 14
+    p.Parent = row
+    addCorner(p, 6)
+
+    m.MouseButton1Click:Connect(function() setV(val - step) end)
+    p.MouseButton1Click:Connect(function() setV(val + step) end)
+    setV(initVal)
+    return setV
+end
+
+local function makeGridBtn(parent, txt, xScale, yPos, wScale, col)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(wScale, -3, 0, 34)
+    b.Position = UDim2.new(xScale, 0, 0, yPos)
+    b.BackgroundColor3 = C.SurfaceAlt
+    b.TextColor3 = col or C.Text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 10
+    b.Text = txt
+    b.AutoButtonColor = false
+    b.Parent = parent
+    addCorner(b, 8)
+    addStroke(b, C.Stroke, 1, 0.45)
+    return b
+end
+
+-- ================= TAB 1: สั่งจากหอ =================
+addSection(PageRemote, "ดูดชิงสิทธิ์แรง (แก้กรอบเหลืองไม่บิน!)")
+
+addSwitch(PageRemote, "👻 โหมดผีมุดใต้ดินถาวร (Noclip ใต้เท้า 22m)", "มุดนอนราบใต้พื้นดินจริง ไม่ดีดขึ้นบนหัว + เลื้อยดูดเศษอัตโนมัติ", State.PermanentVoidCloak, C.Violet, true, function(on)
+    State.PermanentVoidCloak = on
+    setPermanentVoidCloak(on)
+    refreshStatus(on and "ผีใต้พื้น ON — ดูดติดชัวร์" or "กลับขึ้นหอแล้ว")
+end)
+
+local _, setClaimSwitch = addSwitch(PageRemote, "⚔️ โหมดแย่งสิทธิ์ (เกาะติดกองเศษ)", "ตัวอยู่ชิดเศษตลอด ไม่ยอมปล่อยชิ้นที่โดนแย่ง", State.HardClaim, C.Red, true, function(on)
+    State.HardClaim = on
+    Fx.blacklist = {}
+    if not on then
+        State.Carry = false
+        if Fx.setCarrySwitch then Fx.setCarrySwitch(false, true) end
+    end
+    setPermanentVoidCloak(on or State.PermanentVoidCloak)
+    refreshStatus(on and "แย่งสิทธิ์ ON" or "แย่งสิทธิ์ OFF")
+end)
+Fx.setClaimSwitch = setClaimSwitch
+
+do
+    local _, setCarry = addSwitch(PageRemote, "🧲 โหมดโหด: หิ้วเศษเก็บทั่วแมพ", "เปิดเพื่อเก็บ | ปิดเพื่อปล่อยเข้าทรง", State.Carry, C.Amber, true, function(on)
+        State.Carry = on
+        if on then
+            State.HardClaim = true
+            Fx.setClaimSwitch(true, true)
+            setPermanentVoidCloak(true)
+        end
+        refreshStatus(on and "กำลังหิ้วเก็บ" or "ปล่อยเข้าทรง")
+    end)
+    Fx.setCarrySwitch = setCarry
+    addSwitch(PageRemote, "🤖 ออโต้: เก็บครบแล้วขึ้นรูปเอง", "เศษหลุดเกินครึ่งจะกลับไปเก็บใหม่", State.AutoForm, C.Green, true, function(on)
+        State.AutoForm = on
+        if not on and State.Carry then Fx.setCarrySwitch(false) end
+    end)
+    addStepper(PageRemote, "ขึ้นรูปเมื่อได้ (ชิ้น)", State.FormAt, 10, 10, 300, "", function(v) State.FormAt = math.floor(v) end)
+end
+
+local GhostBtn = Instance.new("TextButton")
+GhostBtn.Size = UDim2.new(1, -2, 0, 34)
+GhostBtn.BackgroundColor3 = C.Green
+GhostBtn.TextColor3 = C.Bg
+GhostBtn.Font = Enum.Font.GothamBold
+GhostBtn.TextSize = 11
+GhostBtn.Text = "⚡ มุดใต้ดินกวาดชิงสิทธิ์แรง (22m ใต้พื้น x 3 จุด)"
+GhostBtn.Parent = PageRemote
+addCorner(GhostBtn, 9)
+
+GhostBtn.MouseButton1Click:Connect(function()
+    ghostClaimOwnership(function(msg) refreshStatus(msg) end, true)
+end)
+
+local WideBtn = Instance.new("TextButton")
+WideBtn.Size = UDim2.new(1, -2, 0, 34)
+WideBtn.BackgroundColor3 = C.Cyan
+WideBtn.TextColor3 = C.Bg
+WideBtn.Font = Enum.Font.GothamBold
+WideBtn.TextSize = 11
+WideBtn.Text = "🌐 กวาดสิทธิ์ทั้งแมพ (สูงสุด 8 กองเศษ ใช้เวลานานกว่า)"
+WideBtn.Parent = PageRemote
+addCorner(WideBtn, 9)
+
+WideBtn.MouseButton1Click:Connect(function()
+    ghostClaimOwnership(function(msg) refreshStatus(msg) end, true, nil, 8)
+end)
+
+addSwitch(PageRemote, "🛡 ห้ามชนคนตก (Safe No-Fling Barrier)", "เศษตึกหลบผู้เล่นทุกคน + บินอ้อมสูงข้ามหัว ไม่กระแทกคนตก", State.SafeNoFling, C.Green, false, function(on)
+    State.SafeNoFling = on
+    refreshAllCollisionState()
+    for _, data in pairs(Controlled) do
+        if data.align and data.align.Parent then
+            data.align.MaxVelocity = on and 220 or math.huge
+            data.align.Responsiveness = 200
+        end
+    end
+    refreshStatus(on and "กันชนคน ON" or "ปิดกันชนคน")
+end)
+
+local BtnStopTop = Instance.new("TextButton")
+BtnStopTop.Size = UDim2.new(1, -2, 0, 32)
+BtnStopTop.BackgroundColor3 = C.SurfaceAlt
+BtnStopTop.TextColor3 = C.Red
+BtnStopTop.Font = Enum.Font.GothamBold
+BtnStopTop.TextSize = 11
+BtnStopTop.Text = "⏹ ปล่อยเศษตึกทั้งหมด (หยุดท่า)"
+BtnStopTop.Parent = PageRemote
+addCorner(BtnStopTop, 9)
+addStroke(BtnStopTop, C.Red, 1, 0.45)
+
+-- ===== ทรงอาร์ต =====
+do
+    addSection(PageRemote, "🎨 ทรงอาร์ต (ใหม่) — เศษ 40+ ชิ้นจะเห็นทรงชัด", C.Green)
+    local grid = Instance.new("Frame")
+    grid.Size = UDim2.new(1, -2, 0, 304)
+    grid.BackgroundTransparency = 1
+    grid.Parent = PageRemote
+    Fx.artGrid = grid
+end
+
+-- ===== ท่าสวยน่ารัก =====
+addSection(PageRemote, "🎭 ท่ามีชีวิต & เปลี่ยนร่าง (ไม่ซ้ำ!)", C.Pink)
+local CuteGrid = Instance.new("Frame")
+CuteGrid.Size = UDim2.new(1, -2, 0, 76)
+CuteGrid.BackgroundTransparency = 1
+CuteGrid.Parent = PageRemote
+
+-- ===== ท่าใหม่สุดเฟี้ยว =====
+addSection(PageRemote, "🔥 ท่าใหม่สุดเฟี้ยว (New!)", C.Amber)
+local NewGrid = Instance.new("Frame")
+NewGrid.Size = UDim2.new(1, -2, 0, 114)
+NewGrid.BackgroundTransparency = 1
+NewGrid.Parent = PageRemote
+
+-- ===== ท่าสร้างสรรค์ =====
+addSection(PageRemote, "✨ ท่าสร้างสรรค์สุดเท่", C.Pink)
+local CreativeGrid = Instance.new("Frame")
+CreativeGrid.Size = UDim2.new(1, -2, 0, 190)
+CreativeGrid.BackgroundTransparency = 1
+CreativeGrid.Parent = PageRemote
+
+-- ===== ท่าคลาสสิก =====
+addSection(PageRemote, "🌪 ท่าคลาสสิก", C.Cyan)
+local ClassicGrid = Instance.new("Frame")
+ClassicGrid.Size = UDim2.new(1, -2, 0, 190)
+ClassicGrid.BackgroundTransparency = 1
+ClassicGrid.Parent = PageRemote
+
+local WHITE = Color3.new(1, 1, 1)
+local CUTE_DEFS = {
+    { "JELLYFISH", "🐙 แมงกะพรุนว่ายน้ำขยับหนวด",    0,   0,  C.Cyan,   C.Bg },
+    { "MORPH",     "🧊 เปลี่ยนร่าง ลูกบาศก์→หัวใจ→ดาว", 0.5, 0,  C.Pink,   WHITE },
+    { "EQUALIZER", "📊 อีควอไลเซอร์เต้นตามจังหวะ",    0,   38, C.Green,  C.Bg },
+    { "DOCOCK",    "🦾 แขนกล Dr.Octopus 4 แขน",    0.5, 38, C.Red,    WHITE },
+}
+
+local NEW_DEFS = {
+    { "SOLAR",     "🪐 ระบบสุริยะ + ดาวเสาร์",   0,   0,  C.Amber,  C.Bg },
+    { "PORTAL",    "🌀 ประตูมิติหมุนวนหลังเป้า",  0.5, 0,  C.Violet, WHITE },
+    { "CROWN",     "👑 มงกุฎจักรพรรดิเหนือหัว",  0,   38, C.Amber,  C.Bg },
+    { "BUTTERFLY", "🦋 ผีเสื้อยักษ์กระพือปีก",    0.5, 38, C.Pink,   WHITE },
+    { "ATOM",      "⚛️ อะตอม 3 วงโคจรเร็ว",     0,   76, C.Cyan,   C.Bg },
+    { "LANTERN",   "🏮 โคมลอยยี่เป็งลอยฟ้า",    0.5, 76, C.Red,    WHITE },
+}
+
+local CREATIVE_DEFS = {
+    { "UFO",      "🛸 จานบิน UFO ลำแสงดูด", 0,   0,   C.Green,  C.Bg },
+    { "WINGS",    "🪽 ปีกนางฟ้าติดหลังเป้า", 0.5, 0,   C.Cyan,   C.Bg },
+    { "DRAGON",   "🐉 มังกรเศษตึกเลื้อยตาม", 0,   38,  C.Red,    WHITE },
+    { "OPHANIM",  "👁 วงแหวนทูตสวรรค์ 3 แกน", 0.5, 38,  C.Amber,  C.Bg },
+    { "GALAXY",   "🌌 กาแล็กซี 3 แขนยักษ์",  0,   76,  C.Violet, WHITE },
+    { "DNA",      "🧬 เกลียวคู่ DNA พุ่งฟ้า", 0.5, 76,  C.Blue,   C.Bg },
+    { "PYRAMID",  "🔺 พีระมิดอียิปต์ลอยฟ้า", 0,   114, C.Amber,  C.Bg },
+    { "FIREWORK", "🎆 พลุดอกไม้ไฟระเบิดฟ้า", 0.5, 114, C.Pink,   WHITE },
+    { "WAVE",     "🌊 กำแพงคลื่นเวฟรอบตัว",  0,   152, C.Cyan,   C.Bg },
+    { "SWARM",    "🐝 ฝูงผึ้งเศษตึกรุมตอม",  0.5, 152, C.Amber,  C.Bg },
+}
+
+local CLASSIC_DEFS = {
+    { "TORNADO",   "พายุเศษตึกล้อมเป้า",  0,   0,   C.Cyan,   C.Bg },
+    { "BLACKHOLE", "หลุมดำรวมเศษตึก",     0.5, 0,   C.Violet, WHITE },
+    { "METEOR",    "อุกกาบาตถล่มหัว",      0,   38,  C.Amber,  C.Bg },
+    { "SNIPE",     "สไนเปอร์ยิงเศษตึก",    0.5, 38,  C.Pink,   WHITE },
+    { "CAGE",      "กรงเศษตึกขังเป้า",     0,   76,  C.Red,    WHITE },
+    { "LIFT",      "ลิฟต์ดีดขึ้นฟ้า",      0.5, 76,  C.Green,  C.Bg },
+    { "RAIN",      "ฝนเศษตึกตกใส่",        0,   114, C.Cyan,   C.Bg },
+    { "SPIN",      "วงแหวนปั่นรอบตัว",     0.5, 114, C.Amber,  C.Bg },
+    { "SANDWICH",  "แซนด์วิชบีบโชว์",      0,   152, C.Pink,   WHITE },
+    { "HEART",     "หัวใจลอยเหนือหัว",     0.5, 152, C.Violet, WHITE },
+}
+
+local ALL_MODE_DEFS = {}
+local ModeBtns = {}
+
+local function setMode(m)
+    State.Mode = (m == "NONE" or State.Mode == m) and "NONE" or m
+    Fx.cageCenter, Fx.liftBase, Fx.liftLastRise = nil, nil, nil
+    Fx.blacklist = {}
+    PeakMoving = 0
+    if State.Mode == "NONE" then
+        releaseAllParts()
+    else
+        claimNetworkEveryFrame()
+        refreshAllCollisionState()
+        if State.Mode == "KILL" then
+            State.HardClaim = true
+            Fx.setClaimSwitch(true, true)
+            setPermanentVoidCloak(true)
+        end
+        task.spawn(function()
+            scanNDSDebrisFar()
+            if State.AutoGhostClaim then
+                ghostClaimOwnership(function(msg) refreshStatus(msg) end)
+            end
+        end)
+    end
+    for _, def in ipairs(ALL_MODE_DEFS) do
+        local btn = ModeBtns[def[1]]
+        local act = (State.Mode == def[1])
+        btn.BackgroundColor3 = act and def[5] or C.SurfaceAlt
+        btn.TextColor3 = act and def[6] or def[5]
+    end
+    refreshStatus()
+end
+
+for _, def in ipairs({
+    { "MOBIUS",    "♾️ แถบเมอบิอุสไหลวน",    0,   0,   C.Cyan,   C.Bg },
+    { "LOTUS",     "🪷 ดอกบัวบาน-หุบ",       0.5, 0,   C.Pink,   WHITE },
+    { "KOI",       "🎏 ปลาคาร์ปคู่ว่ายวน",     0,   38,  C.Amber,  C.Bg },
+    { "WHALE",     "🐋 วาฬแม่ลูกว่ายวนฟ้า",    0.5, 38,  C.Blue,   C.Bg },
+    { "TESSERACT", "🔮 ลูกบาศก์ 4 มิติ",       0,   76,  C.Violet, WHITE },
+    { "KNOT",      "🪢 ปมเกลียวอนันต์",        0.5, 76,  C.Green,  C.Bg },
+    { "HOURGLASS", "⏳ นาฬิกาทรายพลิก",       0,   114, C.Amber,  C.Bg },
+    { "PENDULUM",  "🎐 คลื่นลูกตุ้มสะกดจิต",    0.5, 114, C.Cyan,   C.Bg },
+    { "PHOENIX",   "🔥 ฟีนิกซ์ปีกไฟบินวน",     0,   152, C.Red,    WHITE },
+    { "SHIP",      "⛵ เรือใบกลางทะเลฟ้า",      0.5, 152, C.Blue,   C.Bg },
+    { "SAKURA",    "🌸 ซากุระกลีบร่วง",        0,   190, C.Pink,   WHITE },
+    { "KILL",      "💀 ฆ่าเป้า (ต้องล็อคคน)",   0.5, 190, C.Red,    WHITE },
+    { "NAGA",      "🐉 พญานาค 5 เศียร",         0,   228, C.Green,  C.Bg },
+    { "FOX",       "🦊 จิ้งจอกเก้าหาง",           0.5, 228, C.Amber,  C.Bg },
+    { "KRAKEN",    "🦑 คราเคนยักษ์",             0,   266, C.Violet, WHITE },
+}) do
+    table.insert(ALL_MODE_DEFS, def)
+    local btn = makeGridBtn(Fx.artGrid, def[2], def[3], def[4], 0.5, def[5])
+    ModeBtns[def[1]] = btn
+    btn.MouseButton1Click:Connect(function() setMode(def[1]) end)
+end
+
+for _, def in ipairs(CUTE_DEFS) do
+    table.insert(ALL_MODE_DEFS, def)
+    local btn = makeGridBtn(CuteGrid, def[2], def[3], def[4], 0.5, def[5])
+    ModeBtns[def[1]] = btn
+    btn.MouseButton1Click:Connect(function() setMode(def[1]) end)
+end
+
+for _, def in ipairs(NEW_DEFS) do
+    table.insert(ALL_MODE_DEFS, def)
+    local btn = makeGridBtn(NewGrid, def[2], def[3], def[4], 0.5, def[5])
+    ModeBtns[def[1]] = btn
+    btn.MouseButton1Click:Connect(function() setMode(def[1]) end)
+end
+
+for _, def in ipairs(CREATIVE_DEFS) do
+    table.insert(ALL_MODE_DEFS, def)
+    local btn = makeGridBtn(CreativeGrid, def[2], def[3], def[4], 0.5, def[5])
+    ModeBtns[def[1]] = btn
+    btn.MouseButton1Click:Connect(function() setMode(def[1]) end)
+end
+
+for _, def in ipairs(CLASSIC_DEFS) do
+    table.insert(ALL_MODE_DEFS, def)
+    local btn = makeGridBtn(ClassicGrid, def[2], def[3], def[4], 0.5, def[5])
+    ModeBtns[def[1]] = btn
+    btn.MouseButton1Click:Connect(function() setMode(def[1]) end)
+end
+
+BtnStopTop.MouseButton1Click:Connect(function() setMode("NONE") end)
+
+addSection(PageRemote, "ตัวช่วยส่อง & กันแย่งสิทธิ์")
+addSwitch(PageRemote, "แอบส่องกล้องตามเป้าหมาย (Spectate)", "ส่องกล้องดูเป้าโดยไม่ขยับตัวละคร", false, C.Violet, false, function(on)
+    State.SpectateTarget = on; syncCameraSubject(); refreshStatus()
+end)
+
+addSwitch(PageRemote, "ออโต้กวาดชิงสิทธิ์เมื่อมีชิ้นเหลืองค้าง", "กวาดชิงสิทธิ์ใต้กองเศษตึกอัตโนมัติถ้าชิ้นบินได้น้อย", State.AutoGhostClaim, C.Cyan, false, function(on)
+    State.AutoGhostClaim = on
+    if on and State.Mode ~= "NONE" then
+        ghostClaimOwnership(function(msg) refreshStatus(msg) end)
+    end
+end)
+
+addSwitch(PageRemote, "กันโปรแย่งสิทธิ์อัตโนมัติ (Anti-Steal)", "ถ้าโดนแย่งชิ้นบินไปเกิน 40% จะกวาดชิงคืนทันที", State.AntiSteal, C.Red, false, function(on)
+    State.AntiSteal = on
+end)
+
+addSwitch(PageRemote, "ให้เศษตึกชนได้ (ต้องปิด 'ห้ามชนคนตก' ก่อน)", "เปิด = ชนกระเด็น | ปิด = ไม่ชน", State.CanCollideParts, C.Red, false, function(on)
+    State.CanCollideParts = on
+    refreshAllCollisionState()
+    refreshStatus(wantCollide() and "โหมดชนได้" or "ไม่ชนคน")
+end)
+
+-- ================= TAB 2: รายชื่อคน =================
+addSection(PagePlayers, "กดที่ชื่อผู้เล่นเพื่อล็อคเป้าหมาย")
+
+local SearchBox = Instance.new("TextBox")
+SearchBox.Size = UDim2.new(1, -2, 0, 28)
+SearchBox.BackgroundColor3 = C.Surface
+SearchBox.TextColor3 = C.Text
+SearchBox.PlaceholderText = "พิมพ์ชื่อเพื่อกรองรายชื่อ..."
+SearchBox.PlaceholderColor3 = C.SubText
+SearchBox.Text = ""
+SearchBox.Font = Enum.Font.GothamMedium
+SearchBox.TextSize = 11
+SearchBox.ClearTextOnFocus = false
+SearchBox.Parent = PagePlayers
+addCorner(SearchBox, 8)
+addStroke(SearchBox, C.Stroke, 1, 0.45)
+
+local ActionRow = Instance.new("Frame")
+ActionRow.Size = UDim2.new(1, -2, 0, 28)
+ActionRow.BackgroundTransparency = 1
+ActionRow.Parent = PagePlayers
+
+local RefreshBtn = Instance.new("TextButton")
+RefreshBtn.Size = UDim2.new(0.5, -3, 1, 0)
+RefreshBtn.Position = UDim2.new(0, 0, 0, 0)
+RefreshBtn.BackgroundColor3 = C.SurfaceAlt
+RefreshBtn.TextColor3 = C.Cyan
+RefreshBtn.Font = Enum.Font.GothamBold
+RefreshBtn.TextSize = 11
+RefreshBtn.Text = "รีเฟรชรายชื่อ"
+RefreshBtn.Parent = ActionRow
+addCorner(RefreshBtn, 8)
+addStroke(RefreshBtn, C.Cyan, 1, 0.4)
+
+local UnlockBtn = Instance.new("TextButton")
+UnlockBtn.Size = UDim2.new(0.5, -3, 1, 0)
+UnlockBtn.Position = UDim2.new(0.5, 3, 0, 0)
+UnlockBtn.BackgroundColor3 = C.SurfaceAlt
+UnlockBtn.TextColor3 = C.Red
+UnlockBtn.Font = Enum.Font.GothamBold
+UnlockBtn.TextSize = 11
+UnlockBtn.Text = "ปลดล็อคเป้า"
+UnlockBtn.Parent = ActionRow
+addCorner(UnlockBtn, 8)
+addStroke(UnlockBtn, C.Red, 1, 0.4)
+
+local PlayerListFrame = Instance.new("Frame")
+PlayerListFrame.Size = UDim2.new(1, -2, 0, 0)
+PlayerListFrame.AutomaticSize = Enum.AutomaticSize.Y
+PlayerListFrame.BackgroundTransparency = 1
+PlayerListFrame.Parent = PagePlayers
+
+local PListLayout = Instance.new("UIListLayout", PlayerListFrame)
+PListLayout.Padding = UDim.new(0, 5)
+PListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+local function rebuildPlayerList()
+    for _, ch in ipairs(PlayerListFrame:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
+    local q = string.lower(State.PlayerFilter or "")
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local disp = plr.DisplayName .. " (@" .. plr.Name .. ")"
+            if q == "" or string.find(string.lower(disp), q, 1, true) then
+                local isSel = (State.SelectedPlayer == plr.Name)
+                local row = Instance.new("TextButton")
+                row.Size = UDim2.new(1, 0, 0, 30)
+                row.BackgroundColor3 = isSel and C.Cyan or C.Surface
+                row.TextColor3 = isSel and C.Bg or C.Text
+                row.Font = Enum.Font.GothamBold
+                row.TextSize = 11
+                row.Text = (isSel and "★ " or "") .. disp
+                row.TextTruncate = Enum.TextTruncate.AtEnd
+                row.Parent = PlayerListFrame
+                addCorner(row, 8)
+                addStroke(row, isSel and C.Cyan or C.Stroke, 1, 0.45)
+
+                row.MouseButton1Click:Connect(function()
+                    State.SelectedPlayer = plr.Name
+                    LastTargetPos = nil
+                    LastTargetVel = Vector3.zero
+                    Fx.cageCenter, Fx.liftBase, Fx.liftLastRise = nil, nil, nil
+                    Fx.blacklist = {}
+                    PeakMoving = 0
+                    bindTargetRespawn(plr)
+                    rebuildPlayerList()
+                    syncCameraSubject()
+                    if State.Mode ~= "NONE" then
+                        claimNetworkEveryFrame()
+                        task.spawn(function()
+                            scanNDSDebrisFar()
+                            if State.AutoGhostClaim then
+                                ghostClaimOwnership(function(msg) refreshStatus(msg) end)
+                            end
+                        end)
+                    end
+                    refreshStatus("ล็อค " .. plr.Name)
+                end)
+            end
+        end
+    end
+end
+
+UnlockBtn.MouseButton1Click:Connect(function()
+    State.SelectedPlayer = nil
+    LastTargetPos = nil
+    LastTargetVel = Vector3.zero
+    Fx.cageCenter, Fx.liftBase, Fx.liftLastRise = nil, nil, nil
+    bindTargetRespawn(nil)
+    syncCameraSubject()
+    rebuildPlayerList()
+    refreshStatus("ปลดล็อคแล้ว")
+end)
+
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function() State.PlayerFilter = SearchBox.Text; rebuildPlayerList() end)
+RefreshBtn.MouseButton1Click:Connect(rebuildPlayerList)
+trackConn(Players.PlayerAdded:Connect(rebuildPlayerList))
+local function pickRandomNextTarget(leaving)
+    local withChar, any = {}, {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr ~= leaving then
+            any[#any + 1] = plr
+            if plr.Character and getCharRootPart(plr.Character) then
+                withChar[#withChar + 1] = plr
+            end
+        end
+    end
+    local pool = (#withChar > 0) and withChar or any
+    if #pool == 0 then return nil end
+    return pool[math.random(1, #pool)]
+end
+
+trackConn(Players.PlayerRemoving:Connect(function(plr)
+    if State.SelectedPlayer == plr.Name then
+        LastTargetPos = nil
+        LastTargetVel = Vector3.zero
+        Fx.cageCenter, Fx.liftBase, Fx.liftLastRise = nil, nil, nil
+        Fx.blacklist = {}
+        PeakMoving = 0
+
+        local nextPlr = State.AutoNextTarget and pickRandomNextTarget(plr) or nil
+        if nextPlr then
+            State.SelectedPlayer = nextPlr.Name
+            bindTargetRespawn(nextPlr)
+            -- SpectateTarget is left as the user set it, so the switch UI and the camera stay in sync
+            if State.Mode ~= "NONE" then
+                claimNetworkEveryFrame()
+                task.spawn(function()
+                    scanNDSDebrisFar()
+                    if State.AutoGhostClaim then
+                        ghostClaimOwnership(function(msg) refreshStatus(msg) end)
+                    end
+                end)
+            end
+            refreshStatus("เป้าออก → สุ่มคนใหม่: " .. nextPlr.Name)
+        else
+            State.SelectedPlayer = nil
+            bindTargetRespawn(nil)
+            refreshStatus("เป้าออก และไม่มีคนอื่นให้ล็อค")
+        end
+        syncCameraSubject()
+    end
+    task.delay(0.25, rebuildPlayerList)
+    refreshStatus()
+end))
+
+-- ================= TAB 3: ตั้งค่า =================
+addSection(PageTune, "ปรับความแรงชิงสิทธิ์ & การซ่อนใต้พื้น")
+addStepper(PageTune, "ความลึกมุดใต้ดิน (5-8m ใกล้เป้าสุด)", State.UnderOffset, 1, 5, 90, "m", function(v) State.UnderOffset = v end)
+addStepper(PageTune, "เวลาพัลส์ต่อจุด (0.5-0.9วิ=ดูดติดกว่า)", State.PulseDuration, 0.05, 0.08, 1.5, "s", function(v) State.PulseDuration = v end)
+addStepper(PageTune, "จำนวนกองเศษที่กวาดต่อรอบ", State.SweepSpots, 1, 1, 10, "จุด", function(v) State.SweepSpots = math.floor(v) end)
+addStepper(PageTune, "ระยะบาเรียกันชนคน", State.SafeMargin, 1.0, 5.0, 22.0, "m", function(v) State.SafeMargin = v end)
+addStepper(PageTune, "ความสูงจากเป้าหมาย (Height)", State.HeightOffset, 1, -10, 40, "m", function(v) State.HeightOffset = v end)
+addStepper(PageTune, "ระยะห่างจากเป้าหมาย (Distance)", State.TargetDist, 1, 0, 30, "m", function(v) State.TargetDist = v end)
+addStepper(PageTune, "รัศมีพายุ / ขนาดเอฟเฟกต์", State.Radius, 1.0, 4.0, 30.0, "m", function(v) State.Radius = v end)
+addStepper(PageTune, "ความเร็วเอฟเฟกต์", State.Speed, 0.5, 1.0, 20.0, "", function(v) State.Speed = v end)
+addStepper(PageTune, "จำนวนเศษตึกสูงสุด", State.MaxParts, 10, 10, 800, "", function(v) State.MaxParts = math.floor(v) end)
+addStepper(PageTune, "รัศมีสแกน (สุด = ไม่จำกัด)", State.ScanRadius, 100, 100, 3000, "", function(v) State.ScanRadius = v end)
+addSwitch(PageTune, "ซ่อนกรอบสีเหลืองรกจอ (โชว์เฉพาะสีเขียว)", "แสดงกรอบเฉพาะชิ้นที่ได้สิทธิ์บินจริง ลดความลายตา", State.HideYellowESP, C.Green, false, function(on)
+    State.HideYellowESP = on
+    refreshAllESP()
+end)
+addSwitch(PageTune, "โละชิ้นเหลืองค้างอัตโนมัติ (Auto-Prune)", "ปล่อยชิ้นที่รอสิทธิ์เกิน 4.5 วิ เพื่อรับเศษสดใหม่ที่บินได้", State.AutoPruneYellow, C.Cyan, false, function(on) State.AutoPruneYellow = on end)
+addSwitch(PageTune, "สลับดูดเศษพายุสดใหม่ (Smart Swap)", "เตะชิ้นค้างออกอัตโนมัติทันทีที่มีเศษพายุหลุดใหม่", State.SmartSwap, C.Green, false, function(on) State.SmartSwap = on end)
+addStepper(PageTune, "ขนาดชิ้นใหญ่สุดที่ดึง", State.MaxSize, 2, 2, 200, "", function(v) State.MaxSize = v end)
+addSwitch(PageTune, "ข้ามตัวกรอง 'เชื่อมติดแมพ' (ดีบัก)", "เปิดถ้ากองบนพื้นโดนกรองเป็น 'เชื่อม' เกือบหมด", State.IgnoreGrounded, C.Amber, false, function(on) State.IgnoreGrounded = on end)
+addSwitch(PageTune, "แสดงกรอบสีบนเศษตึก (ESP)", "เปิด/ปิดกรอบสีทั้งหมด", State.ShowESP, C.Cyan, false, function(on)
+    State.ShowESP = on
+    refreshAllESP()
+end)
+addSwitch(PageTune, "กันตกที่สูงตาย (No Fall Damage)", "ปิดดาเมจตกที่สูงของ NDS", State.NoFallDamage, C.Green, false, function(on) State.NoFallDamage = on; if on then applyNoFallDamage() end end)
+
+-- ================= ART SHAPES =================
+-- แต่ละทรง: h = ครึ่งความสูง (เท่าของรัศมี), fn คืนตำแหน่งเทียบกับจุดกลางทรง
+do
+    local TAU = math.pi * 2
+    local ART = {}
+    Fx.art = ART
+
+    local function yaw(x, y, z, a)
+        local c, s = math.cos(a), math.sin(a)
+        return Vector3.new(x * c - z * s, y, x * s + z * c)
+    end
+
+    -- ขอบแถบเมอบิอุสเป็นเส้นปิดเส้นเดียวยาว 2 รอบ เศษจึงไหลสลับบน-ล่างได้ไม่สะดุด
+    ART.MOBIUS = { h = 0.75, fn = function(i, n, t, R)
+        local u, v
+        if i % 3 == 0 then
+            local m = math.max(math.floor(n / 3), 1)
+            u, v = (i / 3 - 1) / m * TAU + t * 0.5, 0
+        else
+            local m = math.max(n - math.floor(n / 3), 1)
+            local k = i - math.floor(i / 3) - 1
+            u, v = k / m * TAU * 2 + t * 0.5, R * 0.36
+        end
+        local r = R * 1.15 + v * math.cos(u / 2)
+        local x, y, z = r * math.cos(u), v * math.sin(u / 2), r * math.sin(u)
+        local c, s = math.cos(0.22), math.sin(0.22)
+        return yaw(x, y * c - z * s, y * s + z * c, t * 0.15)
+    end }
+
+    -- กลีบ 2 ชั้น ชั้นละ 6 กลีบ + เกสรหมุนตรงกลาง บานแล้วหุบช้าๆ
+    ART.LOTUS = { h = 0.8, fn = function(i, n, t, R)
+        if i % 9 == 0 then
+            local a = i * 2.399 + t * 1.2
+            return Vector3.new(math.cos(a) * R * 0.22, -R * 0.45 + math.sin(t * 2 + i) * 0.5, math.sin(a) * R * 0.22)
+        end
+        local k = i - math.floor(i / 9) - 1
+        local per = math.max(math.ceil((n - math.floor(n / 9)) / 12), 1)
+        local pid = k % 12
+        local s = (math.floor(k / 12) + 0.5) / per
+        local layer = pid < 6 and 0 or 1
+        local bloom = 0.5 - 0.5 * math.cos(t * 0.7)
+        local tilt = layer == 0 and (1.2 - 0.95 * bloom) or (1.45 - 0.7 * bloom)
+        local len = layer == 0 and R * 1.35 or R * 0.95
+        local u = math.max(math.sin(math.pi * s), 0)
+        local side = 0
+        if s < 0.499 then side = -1 elseif s > 0.501 then side = 1 end
+        local halfW = len * 0.22 * math.max(math.sin(math.pi * u ^ 0.8), 0)
+        local dist = R * 0.15 + len * u * math.cos(tilt)
+        local up = len * u * math.sin(tilt) + u * u * len * 0.14 - R * 0.7
+        local a = (pid % 6) / 6 * TAU + layer * TAU / 12 + t * 0.2
+        local ca, sa = math.cos(a), math.sin(a)
+        return Vector3.new(ca * dist - sa * side * halfW, up, sa * dist + ca * side * halfW)
+    end }
+
+    -- ปลา 2 ตัวไล่กันเป็นวงหยินหยาง มองจากพื้นขึ้นไปเห็นทรงชัด
+    ART.KOI = { h = 0.25, fn = function(i, n, t, R)
+        local fish = (i - 1) % 2
+        local k = math.floor((i - 1) / 2)
+        local q = (k + 0.5) / math.max(math.ceil(n / 2), 1)
+        local side = (k % 2 == 0) and 1 or -1
+        local s, width
+        if q < 0.72 then
+            s = q / 0.72
+            width = R * 0.06 + R * 0.28 * math.max(math.sin(math.pi * s ^ 0.6), 0)
+        else
+            local sub = (q - 0.72) / 0.28
+            s = 1 + sub * 0.32
+            width = R * (0.06 + sub * 0.42)
+        end
+        local a = t * 0.8 + fish * math.pi - s * 2.2
+        local r = R * 1.15 + math.sin(t * 5 - s * 4) * s * R * 0.12 + side * width
+        return Vector3.new(math.cos(a) * r, math.sin(t * 1.3 + fish * math.pi) * R * 0.15, math.sin(a) * r)
+    end }
+
+    -- ===== v24: ตัวช่วยแบ่งชิ้นเป็นหมวด =====
+    -- pattern = สตริงตัวอักษร 1 ตัว = 1 ชิ้นในรอบ (เช่น "BBFBP") วนซ้ำทุกรอบ
+    -- คืน (หมวด, ลำดับในหมวด 0.., จำนวนรวมของหมวดนั้น) ของชิ้นที่ i จาก n
+    -- ชิ้นแรกๆ ของรอบกระจายทุกหมวดไว้แล้ว ทรงจึงยังอ่านออกแม้ได้เศษไม่ถึงรอบ
+    local function makeLayout(pattern)
+        local L = #pattern
+        local cats, perCycle, rankIn, prefix = {}, {}, {}, { [0] = {} }
+        local run = {}
+        for s = 1, L do
+            local c = pattern:sub(s, s)
+            cats[s] = c
+            run[c] = (run[c] or 0) + 1
+            rankIn[s] = run[c] - 1
+            perCycle[c] = run[c]
+            local snap = {}
+            for k, v in pairs(run) do snap[k] = v end
+            prefix[s] = snap
+        end
+        return function(i, n)
+            local s = (i - 1) % L + 1
+            local cat = cats[s]
+            local pre = prefix[n % L][cat] or 0
+            local total = math.floor(n / L) * perCycle[cat] + pre
+            return cat, math.floor((i - 1) / L) * perCycle[cat] + rankIn[s], math.max(total, 1)
+        end
+    end
+
+    local function frac(x) return x - math.floor(x) end
+
+    -- ===== 🐋 วาฬยักษ์ v2: เพิ่มตา ปาก ครีบหลัง ลูกวาฬ ฟองน้ำท้ายหาง และตัวลอยขึ้นลงตามคลื่น =====
+    local whaleLayout = makeLayout("BBFBBPBSBCBBFBDBMBUBCPSF")
+    local function whGirth(s, R)
+        return R * 0.58 * math.max(math.sin(math.pi * (0.12 + 0.88 * s)), 0) ^ 0.8
+    end
+    local function whSwim(s, t, R)
+        return math.sin(t * 2 - s * 3.2) * s * s * R * 0.22
+    end
+
+    ART.WHALE = { h = 0.85, fn = function(i, n, t, R)
+        local cat, r, tot = whaleLayout(i, n)
+        local heave = math.sin(t * 0.9) * R * 0.12
+        local s, out, up
+        if cat == "B" then
+            -- ลำตัว 4 เส้น: หลัง ข้างนอก ท้อง ข้างใน
+            local lane = r % 4
+            s = (math.floor(r / 4) + 0.5) / math.max(math.ceil(tot / 4), 1) * 0.92
+            local phi = lane * math.pi / 2
+            local g = whGirth(s, R)
+            out = g * math.sin(phi)
+            up = g * math.cos(phi) * 0.9 + whSwim(s, t, R)
+        elseif cat == "F" then
+            -- ใบหาง 2 แฉก สะบัดขึ้นเล็กน้อยที่ปลาย
+            local side = (r % 2 == 0) and 1 or -1
+            local d = (math.floor(r / 2) % 3) / 2
+            s = 0.96 + d * 0.14
+            out = side * (0.1 + d * 0.6) * R
+            up = whSwim(s, t, R) + d * R * 0.08
+        elseif cat == "P" then
+            -- ครีบอก 2 ข้างพายสลับกัน
+            local side = (r % 2 == 0) and 1 or -1
+            local step = math.floor(r / 2) % 3 + 1
+            s = 0.3 + step * 0.04
+            out = side * (whGirth(s, R) + step * R * 0.17)
+            up = -R * 0.18 - step * R * 0.04 + whSwim(s, t, R)
+                + math.sin(t * 2.2 + (side > 0 and 0 or 1.4)) * step * R * 0.05
+        elseif cat == "D" then
+            -- ครีบหลังเฉียงไปด้านหลัง
+            local k = r % 3
+            s = 0.62 + k * 0.045
+            out = 0
+            up = whGirth(s, R) * 0.9 + whSwim(s, t, R) + R * (0.07 + 0.075 * k)
+        elseif cat == "M" then
+            if r == 0 then
+                -- ตา (นูนออกมานิดนึงให้เห็นเป็นจุด)
+                s = 0.14
+                local phi = math.pi / 2 - 0.28
+                local g = whGirth(s, R)
+                out = g * math.sin(phi) * 1.12
+                up = g * math.cos(phi) * 0.9 + whSwim(s, t, R)
+            else
+                -- เส้นปาก โค้งยิ้มเฉียงขึ้นไปหาตา
+                local u = (r - 0.5) / math.max(tot - 1, 1)
+                s = 0.025 + u * 0.24
+                local phi = math.pi / 2 + 0.55 - u * 0.35
+                local g = whGirth(s, R)
+                out = g * math.sin(phi) * 1.03
+                up = g * math.cos(phi) * 0.9 + whSwim(s, t, R)
+            end
+        elseif cat == "S" then
+            -- น้ำพุจากรูหายใจ
+            local drop = (t * 0.8 + r * 0.23) % 1
+            s = 0.2 + math.sin(r * 2.4) * drop * 0.1
+            out = math.cos(r * 2.4) * drop * R * 0.35
+            up = whGirth(0.2, R) * 0.8 + 4 * drop * (1 - drop * 0.6) * R * 0.35
+        elseif cat == "U" then
+            -- ฟองน้ำลอยตามหลังหาง
+            local drop = (t * 0.45 + r * 0.41) % 1
+            s = 1.06 + drop * 0.4
+            out = math.sin(r * 3.1) * R * (0.12 + drop * 0.12)
+            up = whSwim(1.0, t, R) - R * 0.05 + drop * R * 0.7 + math.sin(t * 3 + r) * R * 0.04
+        else
+            -- ลูกวาฬว่ายคู่ข้างแม่ (ด้านในวงโคจร)
+            local u = (r + 0.5) / tot
+            local alt = (r % 2 == 0) and 1 or -1
+            s = 0.28 + u * 0.32 + math.sin(t * 0.6) * 0.05
+            out = -R * 0.95 + alt * R * 0.05
+            up = -R * 0.3 + alt * R * 0.07 * math.sin(math.pi * (0.15 + 0.7 * u)) + math.sin(t * 3 - u * 3) * R * 0.04
+            if u > 0.75 then
+                up = up + math.sin(t * 4.2) * R * 0.1 * ((u - 0.75) / 0.25)
+            end
+        end
+        local path = R * 2.1
+        local a = t * 0.35 - s * (R * 2.8) / path
+        return Vector3.new(math.cos(a) * (path + out), up + heave, math.sin(a) * (path + out))
+    end }
+
+    -- ===== 🔥 ฟีนิกซ์: ปีก 2 ข้างสะบัดเป็นขนเรียงพัด หางยาว 3 เส้นพลิ้ว ประกายไฟร่วง บินวนเอียงตัว =====
+    -- แกนตัวนก: x = ไปข้างหน้า, y = ขึ้น, z = ปีกซ้าย-ขวา
+    local phoenixLayout = makeLayout("WWBWWHTWWTWWETWWHTWWBTWB")
+    ART.PHOENIX = { h = 1.45, fn = function(i, n, t, R)
+        local cat, r, tot = phoenixLayout(i, n)
+        local x, y, z = 0, 0, 0
+        if cat == "W" then
+            local side = (r % 2 == 0) and 1 or -1
+            local Ws = math.max(math.ceil(tot / 2), 1)
+            local Fn = math.max(2, math.min(6, math.floor(Ws / 2)))
+            local q = math.floor(r / 2)
+            local f = q % Fn
+            local m = math.floor(q / Fn)
+            local Pm = math.max(math.ceil(Ws / Fn), 1)
+            local fr = f / (Fn - 1)
+            local psi = -0.12 + 1.1 * fr
+            local len = R * (1.0 + 0.85 * math.sin(math.pi * (0.25 + 0.65 * fr)))
+            local u = 0.3 + 0.7 * (m + 1) / Pm
+            local d = len * u
+            local e = 0.2 + 0.62 * math.sin(t * 2.6 - u * 1.15) * (0.35 + 0.65 * u)
+            local z0 = d * math.cos(psi)
+            x = R * 0.1 - d * math.sin(psi) - R * 0.1 * u * math.sin(e)
+            y = R * 0.05 + z0 * math.sin(e)
+            z = side * (R * 0.1 + z0 * math.cos(e))
+        elseif cat == "B" then
+            local u = (r + 0.5) / tot
+            x = R * 0.38 - u * R * 0.85
+            y = math.sin(math.pi * u) * R * 0.06 * ((r % 2 == 0) and 1 or -1)
+            z = 0
+        elseif cat == "H" then
+            if r == 0 then
+                x, y, z = R * 0.56, R * 0.24, 0
+            elseif r == 1 then
+                x, y, z = R * 0.8, R * 0.17, 0
+            else
+                local k = r - 1
+                x = R * 0.5 - k * R * 0.12
+                y = R * 0.36 + k * R * 0.08 + math.sin(t * 5 + k) * R * 0.03
+                z = ((k % 2 == 0) and 1 or -1) * R * 0.04
+            end
+        elseif cat == "T" then
+            -- หางยาว 3 เส้นพลิ้วเป็นคลื่น
+            local sIdx = r % 3
+            local per = math.max(math.ceil(tot / 3), 1)
+            local u = (math.floor(r / 3) + 1) / per
+            x = -R * 0.45 - u * R * 1.95
+            z = (sIdx - 1) * R * 0.32 * (0.4 + u) + math.sin(t * 2.4 - u * 3.2 + sIdx * 1.3) * R * 0.22 * u
+            y = -R * 0.05 - u * u * R * 0.22 + math.sin(t * 3.1 - u * 4 + sIdx * 1.7) * R * 0.2 * u
+        else
+            -- ประกายไฟปลิวตามหลัง
+            local drop = (t * 0.9 + r * 0.381) % 1
+            x = -R * 0.5 - drop * R * 2.6
+            y = -R * 0.1 - drop * R * 0.6 + math.sin(r * 5) * R * 0.2
+            z = math.cos(r * 5.3) * (0.2 + 0.4 * drop) * R
+        end
+        -- เงยหัวตามจังหวะกระพือ แล้วเอียงตัวเข้าวงเลี้ยว
+        local pitch = 0.16 * math.cos(t * 2.6)
+        local cp, sp = math.cos(pitch), math.sin(pitch)
+        local x1, y1 = x * cp - y * sp, x * sp + y * cp
+        local bank = 0.24
+        local cb, sb = math.cos(bank), math.sin(bank)
+        local y2, z2 = y1 * cb + z * sb, z * cb - y1 * sb
+        local heave = math.sin(t * 0.7) * R * 0.16 + math.sin(t * 2.6 + 0.8) * R * 0.05
+        local a = t * 0.3
+        local rho = R * 1.8
+        local ca, sa = math.cos(a), math.sin(a)
+        return Vector3.new(ca * rho - sa * x1 + ca * z2, y2 + heave, sa * rho + ca * x1 + sa * z2)
+    end }
+
+    -- ===== ⛵ เรือใบกลางทะเลลอยฟ้า: ตัวเรือโคลงตามคลื่น ใบพองลม ธงสะบัด ทะเลวนเป็นเกลียว =====
+    local shipLayout = makeLayout("HSKHSKHMKHSKHSKHFKHSMKHS")
+    ART.SHIP = { h = 0.6, fn = function(i, n, t, R)
+        local cat, r, tot = shipLayout(i, n)
+        if cat == "K" then
+            -- ผิวทะเล: วงริ้วคลื่นซ้อนกัน 1-3 วง คลื่นไล่จากในออกนอก
+            local rings = math.max(1, math.min(3, math.floor(tot / 6)))
+            local j = r % rings
+            local per = math.max(math.ceil(tot / rings), 1)
+            local ang = (math.floor(r / rings) + j * 0.37) / per * math.pi * 2 + t * (0.28 - j * 0.1)
+            local rad = R * (1.2 + 0.55 * j)
+            local wy = -R * 0.36 + math.sin(t * 2.4 - j * 1.7 + ang * 2) * R * 0.13
+            return Vector3.new(math.cos(ang) * rad, wy, math.sin(ang) * rad)
+        end
+        local x, y, z = 0, 0, 0
+        if cat == "H" then
+            local lane = r % 3
+            local per = math.max(math.ceil(tot / 3), 1)
+            x = -R * 1.05 + (math.floor(r / 3) + 0.5) / per * R * 2.4
+            local p = (x - R * 0.15) / (R * 1.2)
+            local w = R * 0.42 * math.max(1 - p * p, 0) ^ 0.55
+            if lane == 2 then
+                y, z = -R * 0.4 + R * 0.4 * p * p, 0
+            else
+                y = R * 0.02 + R * 0.3 * math.max(p, 0) ^ 2.5 + R * 0.18 * math.max(-p, 0) ^ 2.5
+                z = (lane == 0 and -1 or 1) * w
+            end
+        elseif cat == "M" then
+            x, y, z = R * 0.1, (r + 0.5) / tot * R * 1.95, 0
+        elseif cat == "F" then
+            -- ธงสามเหลี่ยมปลายเสาสะบัดตามลม
+            x = R * 0.1 - (r + 1) * R * 0.22
+            y = R * 1.98 - r * R * 0.03
+            z = math.sin(t * 5 - r) * R * 0.08 * (r + 1)
+        else
+            -- ใบเรือสามเหลี่ยม 2 ใบ (ใบหลัง/ใบหัวเรือ) เรียงเป็นแถวลายตะเข็บ
+            local main = (r % 2 == 0)
+            local St = math.max(math.ceil(tot / 2), 1)
+            local q = math.floor(r / 2)
+            local rows = math.max(2, math.min(6, math.ceil(St / 3)))
+            local cols = math.max(math.ceil(St / rows), 1)
+            local row = q % rows
+            local col = math.floor(q / rows)
+            local hf = (row + 0.5) / rows
+            local fc = (col + 0.5 + (row % 2) * 0.25) / (cols + 0.25)
+            local xl, xr
+            if main then
+                xl = R * 0.0
+                xr = R * 0.0 - (1 - hf) * R * 1.0
+            else
+                xl = R * 0.2
+                xr = R * 0.2 + (1 - hf) * R * 1.1
+            end
+            x = xl + (xr - xl) * fc
+            y = R * 0.25 + hf * (main and R * 1.65 or R * 1.5)
+            z = R * 0.28 * math.sin(math.pi * fc) ^ 0.8 * (0.25 + 0.75 * math.sin(math.pi * (hf * 0.9 + 0.05)))
+            z = z * (1 + 0.12 * math.sin(t * 1.8 + hf * 3 + (main and 0 or 1.5)))
+        end
+        -- โคลงเรือ: เอียงตามลม + กระดกหัวท้าย + ขึ้นลงตามคลื่น
+        local pitch = math.sin(t * 0.9) * 0.07
+        local cp, sp = math.cos(pitch), math.sin(pitch)
+        local x1, y1 = x * cp - y * sp, x * sp + y * cp
+        local roll = 0.18 + math.sin(t * 1.1) * 0.07
+        local cr, sr = math.cos(roll), math.sin(roll)
+        local y2, z2 = y1 * cr - z * sr, y1 * sr + z * cr
+        return yaw(x1, y2 + math.sin(t * 1.3) * R * 0.08, z2, t * 0.28)
+    end }
+
+    -- ===== 🌸 ต้นซากุระ: ลำต้นเกลียว กิ่งโค้ง พุ่มดอกหายใจตามลม กลีบร่วงเป็นเกลียวลงเนินดิน =====
+    local sakuraLayout = makeLayout("CPCTBCPCGCTBCPCTBCPCGBTP")
+    ART.SAKURA = { h = 0.92, fn = function(i, n, t, R)
+        local cat, r, tot = sakuraLayout(i, n)
+        local K = 0.8
+        local x, y, z = 0, 0, 0
+        local sway = math.sin(t * 0.8) * 0.06
+        if cat == "T" then
+            local strand = r % 2
+            local u = (math.floor(r / 2) + 0.5) / math.max(math.ceil(tot / 2), 1)
+            local ang = u * 5 + strand * math.pi
+            local rad = R * 0.15 * (1 - 0.45 * u)
+            x = rad * math.cos(ang) + R * 0.18 * math.sin(u * 3.0) + sway * R * u * u
+            y = -R * 0.9 + u * R * 1.5
+            z = rad * math.sin(ang)
+        elseif cat == "B" then
+            local bIdx = r % 4
+            local per = math.max(math.ceil(tot / 4), 1)
+            local u = (math.floor(r / 4) + 1) / per
+            local al = bIdx * math.pi / 2 + 0.6
+            local rr = u * R * 1.0
+            x = math.cos(al) * rr + sway * R * u
+            y = R * 0.35 + R * 1.2 * u - R * 0.5 * u * u
+            z = math.sin(al) * rr
+        elseif cat == "C" then
+            -- พุ่มดอกรูปไข่แบน กระจายแบบ fibonacci + หายใจตามลม
+            local phi = math.acos(1 - 2 * (r + 0.5) / tot)
+            local th = r * 2.39996 + t * 0.18
+            local lump = 1 + 0.18 * math.sin(3 * th + 2 * phi)
+            local breath = 0.92 + 0.08 * math.sin(t * 1.3 + r * 0.7)
+            local rad = R * 1.5 * lump * breath
+            x = math.sin(phi) * math.cos(th) * rad + sway * R * 1.2
+            y = R * 1.5 + math.cos(phi) * R * 0.65 * lump * breath
+            z = math.sin(phi) * math.sin(th) * rad
+        elseif cat == "P" then
+            -- กลีบร่วง: เริ่มใต้พุ่ม ลอยเป็นเกลียวลงพื้น
+            local drop = (t * 0.3 + r * 0.6180339) % 1
+            local th = r * 2.4 + drop * 1.6 + math.sin(t * 1.2 + r) * 0.2
+            local rad = (0.25 + 0.75 * frac(r * 0.7548)) * R * 1.3 + drop * R * 0.45
+            x = math.cos(th) * rad + sway * R * (1 - drop)
+            y = R * 1.25 - drop * R * 2.15 + math.sin(t * 4 + r * 3) * R * 0.05
+            z = math.sin(th) * rad
+        else
+            -- เนินดินโรยกลีบ
+            local ang = r * 2.4 + t * 0.1
+            local rad = (0.25 + 0.75 * frac(r * 0.618)) * R * 1.3
+            x = math.cos(ang) * rad
+            y = -R * 0.9 + (1 - rad / (R * 1.3)) * R * 0.2
+            z = math.sin(ang) * rad
+        end
+        return yaw(x * K, y * K - R * 0.1, z * K, t * 0.2)
+    end }
+
+    -- ===== v29: 🐉 พญานาค 5 เศียร เลื้อยวนบนฟ้า =====
+    local nagaLayout = makeLayout("BBHBCBBHBCBH")
+    ART.NAGA = { h = 0.8, fn = function(i, n, t, R)
+        local cat, r, tot = nagaLayout(i, n)
+        local head = t * 0.4
+        local function spine(s)
+            local a = head - s * 4.4
+            local y = math.sin(s * 9 - t * 2) * R * 0.35 * s + math.max(1 - s / 0.25, 0) ^ 2 * R * 1.1
+            return a, y
+        end
+        if cat == "H" then
+            -- เศียรแผ่เป็นพัด
+            local k = r % 5 - 2
+            local u = (math.floor(r / 5) + 1) / math.max(math.ceil(tot / 5), 1)
+            local a, y = spine(0)
+            local out = R * 1.8 + k * u * R * 0.42
+            local fwd = u * u * R * 0.35
+            local up = y + u * R * (1.0 - math.abs(k) * 0.15) + math.sin(t * 2 + k) * u * R * 0.06
+            return Vector3.new(math.cos(a) * out - math.sin(a) * fwd, up, math.sin(a) * out + math.cos(a) * fwd)
+        end
+        local lanes = (cat == "B") and 3 or 1
+        local s = (math.floor(r / lanes) + 0.5) / math.max(math.ceil(tot / lanes), 1)
+        local a, y = spine(s)
+        local g = R * 0.24 * (1 - s * 0.8)
+        local out = R * 1.8
+        if cat == "B" then
+            local phi = (r % 3) / 3 * TAU
+            out, y = out + math.sin(phi) * g, y + math.cos(phi) * g
+        else
+            y = y + g + R * 0.2 -- หงอนหลัง
+        end
+        return Vector3.new(math.cos(a) * out, y, math.sin(a) * out)
+    end }
+
+    -- ===== 🦊 จิ้งจอกเก้าหาง นั่งแผ่หาง =====
+    local foxLayout = makeLayout("TTBTTHTTBTTETTBTTHTT")
+    ART.FOX = { h = 0.9, fn = function(i, n, t, R)
+        local cat, r, tot = foxLayout(i, n)
+        local x, y, z
+        if cat == "T" then
+            local id = r % 9
+            local u = (math.floor(r / 9) + 1) / math.max(math.ceil(tot / 9), 1)
+            local ang = (id - 4) / 4 * 1.35
+            local len = u * R * 1.9
+            x = -R * 0.4 - math.sin(math.pi * u) * R * 0.4 + u * u * R * 0.2
+            y = -R * 0.4 + math.cos(ang) * len
+            z = math.sin(ang) * len + math.sin(t * 2 - u * 3 + id) * u * R * 0.18
+        elseif cat == "E" then
+            local side = (r % 2 == 0) and 1 or -1
+            local k = math.floor(r / 2) % 3
+            x, y, z = R * 0.42, R * (0.75 + k * 0.14), side * R * (0.17 + k * 0.04)
+        else
+            local phi = math.acos(1 - 2 * (r + 0.5) / tot)
+            local th = r * 2.39996
+            local sx, sy, sz = math.sin(phi) * math.cos(th), math.cos(phi), math.sin(phi) * math.sin(th)
+            if cat == "H" then
+                if r < 3 then
+                    x, y, z = R * (0.75 + r * 0.12), R * (0.42 - r * 0.03), 0 -- ปลายจมูก
+                else
+                    x, y, z = R * 0.45 + sx * R * 0.3, R * 0.48 + sy * R * 0.28, sz * R * 0.28
+                end
+            else
+                x, y, z = sx * R * 0.45 + sy * R * 0.2, -R * 0.3 + sy * R * 0.55, sz * R * 0.36
+            end
+        end
+        return yaw(x, y + math.sin(t * 1.2) * R * 0.08, z, t * 0.2)
+    end }
+
+    -- ===== 🦑 คราเคน หนวด 8 เส้นโบกสะบัด =====
+    local krakenLayout = makeLayout("AAHAAHAAEAAH")
+    ART.KRAKEN = { h = 0.9, fn = function(i, n, t, R)
+        local cat, r, tot = krakenLayout(i, n)
+        local x, y, z
+        if cat == "A" then
+            local arm = r % 8
+            local u = (math.floor(r / 8) + 1) / math.max(math.ceil(tot / 8), 1)
+            local ang = arm / 8 * TAU + math.sin(t * 0.9 + arm - u * 3) * 0.3 * u
+            local rad = R * 0.45 + u * R * 1.7
+            x, z = math.cos(ang) * rad, math.sin(ang) * rad
+            y = -R * 0.4 + math.sin(u * 5 - t * 2.5 + arm * 1.7) * u * R * 0.4 + u * u * R * 0.5
+        elseif cat == "E" then
+            x, y, z = R * 0.72, R * 0.15, ((r % 2 == 0) and 1 or -1) * R * (0.25 + math.floor(r / 2) * 0.07)
+        else
+            local v = (r + 0.5) / tot
+            local th = r * 2.39996
+            local rad = R * 0.65 * math.sqrt(math.max(1 - v * v, 0)) * (1 + 0.07 * math.sin(t * 2))
+            x, y, z = math.cos(th) * rad - v * v * R * 0.35, -R * 0.15 + v * R * 1.35, math.sin(th) * rad
+        end
+        return yaw(x, y, z, t * 0.2)
+    end }
+
+    -- ไฮเปอร์คิวบ์: หมุนในแกน X-W แล้วฉายลง 3 มิติ กล่องในกับกล่องนอกจะกลับด้านสลับกัน
+    local edges = {}
+    for d = 0, 3 do
+        for v = 0, 15 do
+            if math.floor(v / 2 ^ d) % 2 == 0 then
+                table.insert(edges, { v, v + 2 ^ d })
+            end
+        end
+    end
+    local function corner(v, t, R)
+        local x = (v % 2) * 2 - 1
+        local y = (math.floor(v / 2) % 2) * 2 - 1
+        local z = (math.floor(v / 4) % 2) * 2 - 1
+        local w = (math.floor(v / 8) % 2) * 2 - 1
+        local c, s = math.cos(t * 0.5), math.sin(t * 0.5)
+        x, w = x * c - w * s, x * s + w * c
+        local f = 2 / (3 - w) * R * 0.62
+        return yaw(x * f, y * f, z * f, t * 0.2 + 0.5)
+    end
+    ART.TESSERACT = { h = 0.8, fn = function(i, n, t, R)
+        if i <= 16 then return corner(i - 1, t, R) end
+        local e = edges[(i - 17) % 32 + 1]
+        local per = math.max(math.ceil((n - 16) / 32), 1)
+        local u = (math.floor((i - 17) / 32) + 1) / (per + 1)
+        return corner(e[1], t, R):Lerp(corner(e[2], t, R), u)
+    end }
+
+    -- torus knot (2,3) เส้นเดียวพันตัวเอง
+    ART.KNOT = { h = 0.6, fn = function(i, n, t, R)
+        local u = (i - 1) / math.max(n, 1) * TAU + t * 0.25
+        local r = (2 + math.cos(3 * u)) * R * 0.48
+        return yaw(r * math.cos(2 * u), -math.sin(3 * u) * R * 0.52, r * math.sin(2 * u), t * 0.15)
+    end }
+
+    -- โครง 70% ทราย 30% พลิกกลับหัวทุก 7 วินาที
+    ART.HOURGLASS = { h = 1.22, fn = function(i, n, t, R)
+        local j, k = (i - 1) % 20, math.floor((i - 1) / 20)
+        local H, rim, neck = R * 0.95, R * 0.75, R * 0.1
+        if j >= 14 then
+            local sk = k * 6 + (j - 14)
+            local drop = (t * 0.7 + sk * 0.61803) % 1
+            local r = 0.4 + math.max(drop - 0.75, 0) * 2 * rim
+            local a = sk * 2.4
+            return Vector3.new(math.cos(a) * r, H * 0.55 - drop * H * 1.45, math.sin(a) * r)
+        end
+        local total = math.floor(n / 20) * 14 + math.min(n % 20, 14)
+        local fk = k * 14 + j
+        local x, y, z
+        if fk % 2 == 0 then
+            local ri = fk / 2
+            local top = (ri % 2 == 0) and 1 or -1
+            local per = math.max(math.ceil(total / 4), 1)
+            local a = math.floor(ri / 2) / per * TAU + t * 0.6 * top
+            x, y, z = math.cos(a) * rim, H * top, math.sin(a) * rim
+        else
+            local ri = (fk - 1) / 2
+            local per = math.max(math.ceil(total / 8), 1)
+            local v = (math.floor(ri / 4) + 0.5) / per * 2 - 1
+            v = math.max(-1, math.min(1, v))
+            local r = neck + (rim - neck) * math.abs(v) ^ 1.3
+            local a = (ri % 4) / 4 * TAU + v * 0.9
+            x, y, z = math.cos(a) * r, v * H, math.sin(a) * r
+        end
+        local p = math.max((t % 7) - 5.8, 0) / 1.2
+        p = p * p * (3 - 2 * p)
+        local flip = (math.floor(t / 7) + p) * math.pi
+        local c, s = math.cos(flip), math.sin(flip)
+        return yaw(x, y * c - z * s, y * s + z * c, t * 0.25)
+    end }
+
+    -- ลูกตุ้มคาบต่างกันนิดเดียว จะเรียงเป็นคลื่น แตกกระจาย แล้วกลับมาพร้อมกันทุก 40 วินาที
+    ART.PENDULUM = { h = 0.86, fn = function(i, n, t, R)
+        local cols = math.max(2, math.min(20, n))
+        local col = (i - 1) % cols
+        local row = math.floor((i - 1) / cols)
+        local gap = R * 3.2 / (cols - 1)
+        local x = col * gap - R * 1.6 + (math.floor(row / 3) % 2) * gap * 0.5
+        local swing = 0.75 * math.sin(TAU * (12 + col) * t / 40)
+        local len = R * 1.3
+        local y = len * (1 - math.cos(swing)) - R * 0.6 + (row % 3) * R * 0.55
+        return yaw(x, y, len * math.sin(swing), t * 0.1)
+    end }
+end
+
+-- ================= CREATIVE FORMATION CALCULATOR =================
+local function computeCreativeGoal(mode, i, n, tPos, rawPos, effRadius, safe, lookVec, rightVec)
+    local frac = (i - 1) / math.max(n, 1)
+
+    local art = Fx.art[mode]
+    if art then
+        -- OrbitAngle / 5.5 = วินาทีจริงที่ความเร็วปกติ (ปรับ Speed แล้วทรงเร็ว/ช้าตาม)
+        local floorY = safe and (State.SafeMargin + 5.0) or 6.0
+        return tPos + Vector3.new(0, floorY + art.h * effRadius, 0) + art.fn(i, n, OrbitAngle / 5.5, effRadius)
+    end
+
+    if mode == "UFO" then
+        local hoverY = (safe and (State.SafeMargin + 13.0) or 18.0) + math.sin(OrbitAngle * 0.45) * 1.6
+        if frac < 0.55 then
+            local a = (frac / 0.55) * math.pi * 2 + OrbitAngle * 0.7
+            local ringR = (effRadius * 1.15) * (0.75 + (i % 3) * 0.14)
+            return tPos + Vector3.new(math.cos(a) * ringR, hoverY, math.sin(a) * ringR)
+        elseif frac < 0.75 then
+            local sub = (frac - 0.55) / 0.20
+            local a = sub * math.pi * 2 - OrbitAngle * 0.5
+            local domeR = effRadius * 0.42 * (1 - sub * 0.45)
+            return tPos + Vector3.new(math.cos(a) * domeR, hoverY + 2.8 + sub * 3.0, math.sin(a) * domeR)
+        else
+            local sub = (frac - 0.75) / 0.25
+            local drop = (MeteorTick * 0.85 + sub) % 1.0
+            local minY = safe and (State.SafeMargin + 3.5) or 1.5
+            local y = hoverY - 1.5 - drop * (hoverY - minY - 1.5)
+            local beamR = 2.2 + drop * 5.2
+            local a = sub * math.pi * 8 + OrbitAngle * 1.1
+            return tPos + Vector3.new(math.cos(a) * beamR, y, math.sin(a) * beamR)
+        end
+
+    elseif mode == "WINGS" then
+        local side = (i % 2 == 0) and 1 or -1
+        local k = math.floor((i - 1) / 2)
+        local halfN = math.max(math.floor(n / 2), 1)
+        local u = k / halfN
+        local layer = k % 3
+        local flap = math.sin(OrbitAngle * 1.35 - u * 1.2)
+        local span = (safe and (State.SafeMargin * 0.55) or 2.0) + u * (effRadius * 1.45)
+        local archY = 3.5 + math.sin(u * math.pi) * 10.5 - layer * 2.2 + flap * (u * 4.5)
+        local backDist = (safe and (State.SafeMargin + 1.8) or 3.5) + u * 3.5 + flap * (u * 3.2)
+        return tPos + rightVec * (side * span) - lookVec * backDist + Vector3.new(0, archY, 0)
+
+    elseif mode == "DRAGON" then
+        local tSeg = OrbitAngle * 0.55 - (i * 0.13)
+        local rLoop = effRadius + 4.5
+        local x = math.sin(tSeg) * rLoop * 1.25
+        local z = math.sin(tSeg * 2.0) * rLoop * 0.95
+        local y = (safe and (State.SafeMargin + 5.5) or 8.0) + math.cos(tSeg * 1.5) * 5.5 + math.sin(tSeg * 3.0) * 2.0
+        local spread = (i <= 10) and (1.8 - i * 0.12) or 0.5
+        local jitter = Vector3.new(math.cos(i * 2.1) * spread, math.sin(i * 1.7) * spread, math.sin(i * 2.4) * spread)
+        return tPos + Vector3.new(x, y, z) + jitter
+
+    elseif mode == "OPHANIM" then
+        local centerY = safe and (State.SafeMargin + 10.5) or 12.5
+        local ringId = (i - 1) % 3
+        local k = math.floor((i - 1) / 3)
+        local perRing = math.max(math.floor(n / 3), 1)
+        local a = (k / perRing) * math.pi * 2 + OrbitAngle * (ringId == 1 and -0.85 or 0.75)
+        local r = effRadius * (0.72 + ringId * 0.16)
+        local localPt
+        if ringId == 0 then
+            localPt = Vector3.new(math.cos(a) * r, math.sin(a) * r, 0)
+        elseif ringId == 1 then
+            localPt = Vector3.new(0, math.cos(a) * r, math.sin(a) * r)
+        else
+            localPt = Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+        end
+        local yaw = OrbitAngle * 0.35
+        local cy, sy = math.cos(yaw), math.sin(yaw)
+        local rotPt = Vector3.new(localPt.X * cy - localPt.Z * sy, localPt.Y, localPt.X * sy + localPt.Z * cy)
+        return tPos + Vector3.new(0, centerY, 0) + rotPt
+
+    elseif mode == "GALAXY" then
+        local arm = ((i - 1) % 3) * (math.pi * 2 / 3)
+        local rFrac = frac ^ 0.78
+        local r = 3.5 + rFrac * (effRadius * 1.9)
+        local theta = arm + rFrac * 3.8 + OrbitAngle * 0.55
+        local gx = math.cos(theta) * r
+        local gz = math.sin(theta) * r
+        local gy = math.sin(rFrac * math.pi * 2 + i) * 1.2
+        local tilt = 0.44
+        local ct, st = math.cos(tilt), math.sin(tilt)
+        local ty = gy * ct - gz * st
+        local tz = gy * st + gz * ct
+        local baseY = safe and (State.SafeMargin + 15.0) or 17.0
+        return tPos + Vector3.new(gx, baseY + ty, tz)
+
+    elseif mode == "DNA" then
+        local strand = (i % 2 == 0) and 0 or math.pi
+        local yBase = safe and 3.5 or 0.5
+        local height = yBase + frac * 34.0
+        local twist = frac * math.pi * 4.5 + OrbitAngle * 0.65
+        local r = effRadius * 0.95
+        if (i % 5 == 0) and height > (State.SafeMargin + 5.0) then
+            local bridge = ((i % 3) - 1) * 0.45
+            return tPos + Vector3.new(math.cos(twist) * r * bridge, height, math.sin(twist) * r * bridge)
+        end
+        return tPos + Vector3.new(math.cos(twist + strand) * r, height, math.sin(twist + strand) * r)
+
+    elseif mode == "PYRAMID" then
+        local levels = 7
+        local lvl = (i - 1) % levels
+        local hFrac = lvl / (levels - 1)
+        local sideId = math.floor((i - 1) / levels) % 4
+        local along = Fx.hash01(i * 19.3)
+        local halfBase = (effRadius + 3.5) * (1.0 - hFrac * 0.92)
+        local px, pz
+        if sideId == 0 then px, pz = -halfBase + along * 2 * halfBase, halfBase
+        elseif sideId == 1 then px, pz = halfBase, halfBase - along * 2 * halfBase
+        elseif sideId == 2 then px, pz = halfBase - along * 2 * halfBase, -halfBase
+        else px, pz = -halfBase, -halfBase + along * 2 * halfBase end
+        local rot = OrbitAngle * 0.3
+        local cr, sr = math.cos(rot), math.sin(rot)
+        local rx = px * cr - pz * sr
+        local rz = px * sr + pz * cr
+        local baseY = safe and (State.SafeMargin + 3.5) or 0.5
+        return tPos + Vector3.new(rx, baseY + hFrac * 24.0, rz)
+
+    elseif mode == "FIREWORK" then
+        local cycle = (MeteorTick * 0.28) % 1.0
+        local launchY = safe and (State.SafeMargin + 5.0) or 4.0
+        local peakY = launchY + 38.0
+        if cycle < 0.28 then
+            local up = cycle / 0.28
+            local wobble = math.sin(up * 18 + i) * 0.8
+            return tPos + Vector3.new(wobble, launchY + up * (peakY - launchY) - (i % 6) * 0.8, math.cos(up * 18 + i) * 0.8)
+        else
+            local b = (cycle - 0.28) / 0.72
+            local expand = (1 - (1 - b) ^ 3) * (effRadius * 2.1 + 6.0)
+            local droop = -16.0 * (b * b)
+            local golden = 2.39996323
+            local yUnit = 1 - ((i - 0.5) / math.max(n, 1)) * 2
+            local radXZ = math.sqrt(math.max(0, 1 - yUnit * yUnit))
+            local theta = i * golden + OrbitAngle * 0.15
+            local dir = Vector3.new(math.cos(theta) * radXZ, yUnit, math.sin(theta) * radXZ)
+            return tPos + Vector3.new(0, peakY + droop, 0) + dir * expand
+        end
+
+    elseif mode == "WAVE" then
+        local cols = math.max(math.min(n, 28), 8)
+        local colId = (i - 1) % cols
+        local stackId = math.floor((i - 1) / cols)
+        local ang = (colId / cols) * math.pi * 2 + OrbitAngle * 0.15
+        local r = effRadius + 1.8
+        local waveH = math.sin(ang * 2.0 - OrbitAngle * 1.7) * 6.0 + 7.5
+        local y = (safe and 3.5 or 0.5) + waveH + stackId * 2.8
+        return tPos + Vector3.new(math.cos(ang) * r, y, math.sin(ang) * r)
+
+    elseif mode == "SWARM" then
+        local f1 = 0.7 + Fx.hash01(i * 3.1) * 1.4
+        local f2 = 0.6 + Fx.hash01(i * 7.3) * 1.3
+        local f3 = 0.8 + Fx.hash01(i * 11.7) * 1.2
+        local p1 = Fx.hash01(i * 17.1) * math.pi * 2
+        local p2 = Fx.hash01(i * 23.9) * math.pi * 2
+        local p3 = Fx.hash01(i * 29.3) * math.pi * 2
+        local t = MeteorTick * (State.Speed * 0.35)
+        local dir = Vector3.new(math.sin(t * f1 + p1), math.sin(t * f2 + p2) * 0.7, math.cos(t * f3 + p3))
+        if dir.Magnitude < 0.1 then dir = Vector3.new(1, 0.3, 0) end
+        dir = dir.Unit
+        local dist = (safe and (effRadius + 1.5) or (State.Radius * 0.75)) + math.sin(t * 1.5 + p1) * 5.0
+        local centerY = safe and (State.SafeMargin + 3.0) or 4.0
+        return tPos + Vector3.new(0, centerY, 0) + dir * math.max(dist, safe and (State.SafeMargin + 2.5) or 3.0)
+
+    elseif mode == "SOLAR" then
+        local baseY = safe and (State.SafeMargin + 15.0) or 16.0
+        local center = tPos + Vector3.new(0, baseY, 0)
+        if frac < 0.20 then
+            local sub = frac / 0.20
+            local yU = 1 - sub * 2
+            local rXZ = math.sqrt(math.max(0, 1 - yU * yU))
+            local th = i * 2.39996 + OrbitAngle * 0.8
+            local pulseR = 2.0 + math.sin(OrbitAngle * 2.0 + i) * 0.35
+            return center + Vector3.new(math.cos(th) * rXZ, yU, math.sin(th) * rXZ) * pulseR
+        elseif frac < 0.65 then
+            local sub = (frac - 0.20) / 0.45
+            local a = sub * math.pi * 2 + OrbitAngle * 0.55
+            local ringR = effRadius * (1.05 + (i % 4) * 0.14)
+            local lx = math.cos(a) * ringR
+            local lz = math.sin(a) * ringR
+            local tilt = 0.42
+            return center + Vector3.new(lx, lz * math.sin(tilt), lz * math.cos(tilt))
+        else
+            local pId = (i % 4) + 1
+            local orbitR = effRadius * (0.65 + pId * 0.38)
+            local speedMul = 1.4 - pId * 0.22
+            local pa = OrbitAngle * speedMul + pId * 1.7
+            local pPos = Vector3.new(math.cos(pa) * orbitR, math.sin(pa * 2) * 1.4, math.sin(pa) * orbitR)
+            local moonA = OrbitAngle * 3.0 + i * 1.2
+            local moonOff = Vector3.new(math.cos(moonA) * 1.4, math.sin(moonA) * 0.5, math.sin(moonA) * 1.4)
+            return center + pPos + moonOff
+        end
+
+    elseif mode == "PORTAL" then
+        local backDist = safe and (State.SafeMargin + 4.5) or 5.5
+        local upY = safe and (State.SafeMargin + 7.5) or 7.5
+        local center = tPos - lookVec * backDist + Vector3.new(0, upY, 0)
+        if frac < 0.50 then
+            local a = (frac / 0.50) * math.pi * 2 + OrbitAngle * 1.1
+            local r = effRadius * 1.15
+            return center + rightVec * (math.cos(a) * r) + Vector3.new(0, math.sin(a) * r, 0)
+        elseif frac < 0.82 then
+            local a = ((frac - 0.50) / 0.32) * math.pi * 2 - OrbitAngle * 1.4
+            local star = 1.0 + 0.22 * math.cos(a * 6.0)
+            local r = effRadius * 0.74 * star
+            return center + rightVec * (math.cos(a) * r) + Vector3.new(0, math.sin(a) * r, 0)
+        else
+            local a = ((frac - 0.82) / 0.18) * math.pi * 2 + OrbitAngle * 2.2
+            local r = effRadius * 0.30 + math.sin(OrbitAngle * 2.5 + i) * 0.6
+            return center + rightVec * (math.cos(a) * r) + Vector3.new(0, math.sin(a) * r, 0)
+        end
+
+    elseif mode == "CROWN" then
+        local baseY = safe and (State.SafeMargin + 11.5) or 11.0
+        local rot = OrbitAngle * 0.45
+        local r = effRadius * 0.85
+        if i % 3 == 0 then
+            local a = frac * math.pi * 2 + rot
+            return tPos + Vector3.new(math.cos(a) * r, baseY, math.sin(a) * r)
+        else
+            local peaks = 6
+            local k = math.floor((i - 1) / 3)
+            local peakId = k % peaks
+            local tier = (math.floor(k / peaks) % 3) + 1
+            local a = (peakId / peaks) * math.pi * 2 + rot
+            local h = tier * 1.9 + math.sin(OrbitAngle * 1.6 + peakId) * 0.45
+            local shrink = 1.0 + (tier * 0.05)
+            return tPos + Vector3.new(math.cos(a) * r * shrink, baseY + h, math.sin(a) * r * shrink)
+        end
+
+    elseif mode == "BUTTERFLY" then
+        local backDist = safe and (State.SafeMargin + 4.5) or 5.0
+        local upY = safe and (State.SafeMargin + 9.0) or 9.0
+        local center = tPos - lookVec * backDist + Vector3.new(0, upY, 0)
+        local side = (i % 2 == 0) and 1 or -1
+        local k = math.floor((i - 1) / 2)
+        local halfN = math.max(math.floor(n / 2), 1)
+        local u = (k / halfN) * math.pi
+        local scale = effRadius * 0.68
+        local wingR = (1.1 + 0.65 * math.sin(u * 2.0)) * scale
+        local wx = math.sin(u) * wingR
+        local wy = math.cos(u) * wingR * 0.85 + 1.5
+        local flapAngle = math.sin(OrbitAngle * 1.8) * 0.65
+        local outX = wx * math.cos(flapAngle)
+        local backZ = wx * math.sin(flapAngle)
+        return center + rightVec * (side * (1.2 + outX)) - lookVec * backZ + Vector3.new(0, wy, 0)
+
+    elseif mode == "ATOM" then
+        local baseY = safe and (State.SafeMargin + 13.5) or 13.5
+        local center = tPos + Vector3.new(0, baseY, 0)
+        if frac < 0.18 then
+            local a = i * 2.399 + OrbitAngle * 2.5
+            local yU = 1 - (frac / 0.18) * 2
+            local rXZ = math.sqrt(math.max(0, 1 - yU * yU))
+            return center + Vector3.new(math.cos(a) * rXZ, yU, math.sin(a) * rXZ) * 1.9
+        else
+            local ringId = (i - 1) % 3
+            local k = math.floor((i - 1) / 3)
+            local perRing = math.max(math.floor(n / 3), 1)
+            local a = (k / perRing) * math.pi * 2 + OrbitAngle * 2.1
+            local rx = effRadius * 1.25
+            local rz = effRadius * 0.55
+            local lx, lz = math.cos(a) * rx, math.sin(a) * rz
+            local yaw = (ringId * math.pi / 3) + OrbitAngle * 0.25
+            local tilt = 0.92
+            local tx = lx
+            local ty = lz * math.sin(tilt)
+            local tz = lz * math.cos(tilt)
+            local cy, sy = math.cos(yaw), math.sin(yaw)
+            return center + Vector3.new(tx * cy - tz * sy, ty, tx * sy + tz * cy)
+        end
+
+    elseif mode == "LANTERN" then
+        local numLanterns = 5
+        local lid = (i - 1) % numLanterns
+        local k = math.floor((i - 1) / numLanterns)
+        local cycle = (MeteorTick * 0.14 + lid * 0.20) % 1.0
+        local minY = safe and (State.SafeMargin + 4.0) or 3.0
+        local y = minY + cycle * 36.0
+        local ang = (lid / numLanterns) * math.pi * 2 + OrbitAngle * 0.18
+        local dist = effRadius * 1.15 + math.sin(MeteorTick * 1.1 + lid) * 2.2
+        local sway = Vector3.new(math.sin(MeteorTick * 1.5 + lid) * 1.4, 0, math.cos(MeteorTick * 1.3 + lid) * 1.4)
+        local lCenter = tPos + Vector3.new(math.cos(ang) * dist, y, math.sin(ang) * dist) + sway
+        local subA = (k * 2.399) + OrbitAngle * 0.5
+        local subY = ((k % 3) - 1) * 1.1
+        return lCenter + Vector3.new(math.cos(subA) * 1.35, subY, math.sin(subA) * 1.35)
+
+    elseif mode == "JELLYFISH" then
+        local swim = MeteorTick * 2.2
+        local pulse = math.sin(swim)
+        local swimY = math.cos(swim) * 2.8
+        local baseY = (safe and (State.SafeMargin + 12.0) or 13.0) + swimY
+        local center = tPos + Vector3.new(0, baseY, 0)
+        if frac < 0.45 then
+            local sub = frac / 0.45
+            local ringR = math.sin(sub * math.pi * 0.5) * effRadius * (0.58 + 0.22 * pulse)
+            local domeH = math.cos(sub * math.pi * 0.5) * 4.8
+            local a = i * 2.39996 + OrbitAngle * 0.15
+            return center + Vector3.new(math.cos(a) * ringR, domeH, math.sin(a) * ringR)
+        else
+            local tents = 6
+            local tid = (i - 1) % tents
+            local seg = math.floor((i - 1) / tents)
+            local a = (tid / tents) * math.pi * 2
+            local baseR = effRadius * (0.42 + 0.16 * pulse)
+            local wave = math.sin(swim - seg * 0.55) * (0.8 + seg * 0.35)
+            local r = baseR + wave
+            local y = -1.0 - seg * 1.45
+            return center + Vector3.new(math.cos(a) * r, y, math.sin(a) * r)
+        end
+
+    elseif mode == "MORPH" then
+        local baseY = safe and (State.SafeMargin + 11.5) or 12.0
+        local center = tPos + Vector3.new(0, baseY, 0)
+        local cycle = (MeteorTick * 0.30) % 3.0
+        local stage = math.floor(cycle)
+        local raw = cycle - stage
+        local u = math.clamp((raw - 0.55) / 0.45, 0, 1)
+        u = u * u * (3 - 2 * u)
+
+        local function getShapePt(sId)
+            sId = sId % 3
+            if sId == 0 then
+                local side = 4
+                local idx = (i - 1) % (side * side * side)
+                local gx = (idx % side) - 1.5
+                local gy = (math.floor(idx / side) % side) - 1.5
+                local gz = (math.floor(idx / (side * side)) % side) - 1.5
+                local sp = effRadius * 0.36
+                return Vector3.new(gx * sp, gy * sp, gz * sp)
+            elseif sId == 1 then
+                local t = frac * math.pi * 2
+                local hx = 16 * math.sin(t) ^ 3
+                local hy = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+                local sc = effRadius * 0.055
+                local zLayer = ((i % 3) - 1) * 1.2
+                return rightVec * (hx * sc) + Vector3.new(0, hy * sc, 0) + lookVec * zLayer
+            else
+                local arm = (i - 1) % 6
+                local k = math.floor((i - 1) / 6)
+                local perArm = math.max(math.floor(n / 6), 1)
+                local d = ((k / perArm) * 0.85 + 0.15) * (effRadius * 1.05)
+                if arm == 0 then return Vector3.new(d, 0, 0)
+                elseif arm == 1 then return Vector3.new(-d, 0, 0)
+                elseif arm == 2 then return Vector3.new(0, d, 0)
+                elseif arm == 3 then return Vector3.new(0, -d, 0)
+                elseif arm == 4 then return Vector3.new(0, 0, d)
+                else return Vector3.new(0, 0, -d) end
+            end
+        end
+
+        local pA = getShapePt(stage)
+        local pB = getShapePt(stage + 1)
+        return center + pA:Lerp(pB, u)
+
+    elseif mode == "EQUALIZER" then
+        local bars = 8
+        local barId = (i - 1) % bars
+        local lvl = math.floor((i - 1) / bars)
+        local arcAngle = ((barId / (bars - 1)) - 0.5) * 1.65
+        local backDist = safe and (State.SafeMargin + 5.0) or 6.0
+        local radial = effRadius * 0.95 + backDist
+        local posXZ = tPos - lookVec * (math.cos(arcAngle) * radial) + rightVec * (math.sin(arcAngle) * radial)
+        local beat = 0.5 + 0.5 * math.sin(MeteorTick * (3.4 + (barId % 3) * 1.3) + barId * 1.15)
+        local maxLevels = 1 + math.floor(beat * 5.5)
+        local curLvl = lvl % maxLevels
+        local baseY = safe and (State.SafeMargin + 2.5) or 1.5
+        return Vector3.new(posXZ.X, tPos.Y + baseY + curLvl * 2.4, posXZ.Z)
+
+    elseif mode == "DOCOCK" then
+        local arms = 4
+        local armId = (i - 1) % arms
+        local segIdx = math.floor((i - 1) / arms)
+        local perArm = math.max(math.floor(n / arms), 1)
+        local u = segIdx / perArm
+        local side = (armId % 2 == 0) and -1 or 1
+        local upper = (armId < 2) and 1 or -1
+
+        local p0 = tPos - lookVec * (safe and (State.SafeMargin + 1.5) or 2.0) + Vector3.new(0, 3.5 + upper * 1.5, 0)
+        local phase = MeteorTick * 2.0 + armId * 1.57
+        local reach = math.sin(phase) * 3.5
+        local sway = math.cos(phase * 0.8) * 2.5
+
+        local elbowOut = effRadius * (0.85 + 0.25 * upper)
+        local elbowY = (safe and (State.SafeMargin + 9.0) or 8.0) + upper * 4.5 + math.sin(phase) * 2.0
+        local p1 = tPos + rightVec * (side * elbowOut) - lookVec * (safe and (State.SafeMargin + 3.0) or 3.5) + Vector3.new(0, elbowY, 0)
+
+        local tipOut = effRadius * 1.15 + sway
+        local tipFwd = (safe and (State.SafeMargin + 2.5) or 2.0) + reach
+        local tipY = (safe and (State.SafeMargin + 4.5) or 3.5) + upper * 3.2 + math.cos(phase) * 2.2
+        local p2 = tPos + rightVec * (side * tipOut) + lookVec * tipFwd + Vector3.new(0, tipY, 0)
+
+        local omt = 1 - u
+        return p0 * (omt * omt) + p1 * (2 * omt * u) + p2 * (u * u)
+    end
+
+    return nil
+end
+
+-- v26: โหมดฆ่าเป้า พุ่งหมุนใส่เฉพาะคนที่ล็อค เลี่ยงคนอื่น
+Fx.killStep = function(list)
+    local target = findTargetPlayer()
+    local char = target and target.Character
+    local root = char and getCharRootPart(char)
+
+    local others = {}
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr ~= target and plr.Character then
+            local r = getCharRootPart(plr.Character)
+            if r then others[#others + 1] = r.Position end
+        end
+    end
+
+    local now = os.clock()
+    for i, item in ipairs(list) do
+        if root and item.owned then
+            local a = now * 18 + i * 2.4
+            local goal = root.Position + root.AssemblyLinearVelocity * (PingLead + 0.1)
+                + Vector3.new(math.cos(a) * 1.5, ((i % 3) - 1) * 1.2, math.sin(a) * 1.5)
+            for _, pos in ipairs(others) do
+                if (goal - pos).Magnitude < 8 then
+                    goal = goal + Vector3.new(0, 14, 0)
+                    break
+                end
+            end
+            item.align.MaxVelocity = math.huge
+            item.align.MaxForce = math.huge
+            item.align.Position = goal
+            if (goal - item.part.Position).Magnitude > 40 then
+                item.part.CFrame = item.part.CFrame.Rotation + goal + Vector3.new(0, 6, 0)
+            end
+            local diff = goal - item.part.Position
+            if diff.Magnitude > 0.05 then
+                item.part.AssemblyLinearVelocity = diff.Unit * math.min(diff.Magnitude * 20, 350)
+            end
+            item.part.AssemblyAngularVelocity = Vector3.new(6000, 6000, 6000)
+        else
+            item.align.MaxForce = 0
+            item.align.Position = item.part.Position
+        end
+    end
+end
+
+-- ================= MAIN LOOPS =================
+local function stepControlledParts(dt)
+    if _G.__NDSRemoteTroll_RunId ~= MY_RUN_ID then return end
+
+    if CloakActive then
+        claimNetworkEveryFrame()
+        local focusPos = getFocusPos()
+        local anchor = CloakRoamPos or focusPos
+        if anchor then
+            ActiveHidePos = makeUnderDebrisPoint(anchor)
+            enforceUndergroundLock(ActiveHidePos)
+        end
+        local cam = workspace.CurrentCamera
+        if cam and (not State.SpectateTarget) and CloakSavedCamCF then
+            cam.CameraType = Enum.CameraType.Scriptable
+            cam.CFrame = CloakSavedCamCF
+        end
+    end
+
+    if State.Mode == "NONE" then return end
+
+    claimNetworkEveryFrame()
+    OrbitAngle = OrbitAngle + dt * State.Speed
+    MeteorTick = MeteorTick + dt
+
+    local rawPos, _, _, tVel = getFocusPos()
+    if not rawPos then return end
+
+    local safe = State.SafeNoFling
+    local leadVel = tVel or Vector3.zero
+    if leadVel.Magnitude > 70 then leadVel = leadVel.Unit * 70 end -- กันพุ่งเลยเวลาเป้าโดนดีด
+    local tPos = rawPos + leadVel * ((safe and 0.12 or 0.18) + PingLead)
+    local playerPositions = safe and collectAllPlayerPositions() or nil
+    local lookVec = LastTargetLook
+    local rightVec = Vector3.new(-lookVec.Z, 0, lookVec.X)
+
+    local list = {}
+    for p, data in pairs(Controlled) do
+        if p.Parent and not p.Anchored and data.align and data.align.Parent then
+            local nowT = os.clock()
+            local isOwned = checkPartOwned(p)
+            if isOwned == nil then isOwned = (data.owned == true or data.moved == true) end
+            if isOwned then
+                data.lastOwned = nowT
+            end
+            local holdActive = isOwned or ((nowT - (data.lastOwned or 0)) < 0.6)
+            table.insert(list, { part = p, align = data.align, halfSize = data.halfSize or 2.0, owned = holdActive })
+        else
+            detachPart(p)
+        end
+    end
+
+    local n = #list
+
+    if State.Carry and CloakActive then
+        local hrp = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            for i, item in ipairs(list) do
+                if item.owned then
+                    local a = os.clock() * 2 + i * 2.399
+                    local goal = hrp.Position + Vector3.new(math.cos(a) * 6, 1 + (i % 5), math.sin(a) * 6)
+                    item.align.MaxForce = math.huge
+                    item.align.Position = goal
+                    -- เป็นเจ้าของแล้ว วาปตามตัวได้ทันที ไม่โดนทิ้งไว้ข้างหลัง
+                    item.part.CFrame = item.part.CFrame.Rotation + goal
+                    item.part.AssemblyLinearVelocity = Vector3.new(0, 25, 0) -- กันเศษหลับ
+                else
+                    item.align.MaxForce = 0
+                    item.align.Position = item.part.Position
+                end
+            end
+        end
+        return
+    end
+
+    if State.Mode == "KILL" then
+        Fx.killStep(list)
+        return
+    end
+
+    if State.Mode == "CAGE" then
+        if (not Fx.cageCenter) or Fx.cageFor ~= State.SelectedPlayer or (rawPos - Fx.cageCenter).Magnitude > 3.5 then
+            Fx.cageCenter = rawPos
+            Fx.cageFor = State.SelectedPlayer
+        end
+    elseif State.Mode == "LIFT" then
+        local rise = (MeteorTick * (safe and 14 or 24)) % 160
+        if (not Fx.liftBase) or Fx.liftFor ~= State.SelectedPlayer or (Fx.liftLastRise and rise < Fx.liftLastRise) then
+            Fx.liftBase = rawPos
+            Fx.liftFor = State.SelectedPlayer
+        end
+        Fx.liftLastRise = rise
+        Fx.liftRise = rise
+    end
+
+    local stopSpin = safe or (State.Mode == "CAGE" or State.Mode == "LIFT" or State.Mode == "SANDWICH" or State.Mode == "BLACKHOLE")
+
+    for i, item in ipairs(list) do
+        local effRadius = safe and math.max(State.Radius, State.SafeMargin + 2.5) or State.Radius
+        local goal = computeCreativeGoal(State.Mode, i, n, tPos, rawPos, effRadius, safe, lookVec, rightVec)
+
+        if not goal then
+            if State.Mode == "TORNADO" then
+                local ang = OrbitAngle + (i / math.max(n, 1)) * math.pi * 2
+                local height = (safe and 4.0 or 0) + ((i % 7) * 1.6) + math.sin(OrbitAngle * 1.4 + i) * 1.0
+                local rad = effRadius * (0.85 + (i % 4) * 0.18)
+                goal = tPos + Vector3.new(math.cos(ang) * rad, height, math.sin(ang) * rad)
+            elseif State.Mode == "BLACKHOLE" then
+                local yOff = safe and (State.SafeMargin + 8.0) or 2.0
+                local jitter = Vector3.new(math.sin(OrbitAngle * 2 + i) * 2.2, yOff + math.cos(OrbitAngle * 2 + i) * 2.0, math.cos(OrbitAngle * 2 - i) * 2.2)
+                goal = tPos + jitter
+            elseif State.Mode == "METEOR" then
+                local cycle = (MeteorTick * 1.4 + i * 0.25) % 2.4
+                if cycle < 1.3 then
+                    goal = tPos + Vector3.new(math.sin(i) * 5.0, 26 + (i % 5) * 3, math.cos(i) * 5.0)
+                else
+                    if safe then
+                        local ang = i * 2.399
+                        goal = tPos + Vector3.new(math.cos(ang) * effRadius, State.SafeMargin + 5.0, math.sin(ang) * effRadius)
+                    else
+                        goal = tPos + Vector3.new(0, 0.5, 0)
+                    end
+                end
+            elseif State.Mode == "SNIPE" then
+                local phase = (MeteorTick * 2.0 + i * 0.4) % 2.0
+                local ang = i * 1.7
+                if phase < 1.0 then
+                    goal = tPos + Vector3.new(math.cos(ang) * 26, 9 + (i % 4) * 2, math.sin(ang) * 26)
+                else
+                    if safe then
+                        goal = tPos + Vector3.new(math.cos(ang) * (effRadius + 1.5), 5.0 + (i % 4) * 1.5, math.sin(ang) * (effRadius + 1.5))
+                    else
+                        goal = tPos + Vector3.new(0, 1.5, 0)
+                    end
+                end
+            elseif State.Mode == "CAGE" then
+                local H = safe and math.max(9.0, State.SafeMargin + 2.0) or 4.2
+                local face = (i - 1) % 6
+                local k = math.floor((i - 1) / 6)
+                local stepG = safe and 3.6 or 2.8
+                local g1 = ((k % 3) - 1) * stepG
+                local g2 = ((math.floor(k / 3) % 3) - 1) * stepG
+                local c = Fx.cageCenter or rawPos
+                if face == 0 then goal = c + Vector3.new(H, 2.5 + g2, g1)
+                elseif face == 1 then goal = c + Vector3.new(-H, 2.5 + g2, g1)
+                elseif face == 2 then goal = c + Vector3.new(g1, 2.5 + g2, H)
+                elseif face == 3 then goal = c + Vector3.new(g1, 2.5 + g2, -H)
+                elseif face == 4 then goal = c + Vector3.new(g1, safe and (H + 5.5) or -2.5, g2)
+                else goal = c + Vector3.new(g1, H + 3.0, g2) end
+            elseif State.Mode == "LIFT" then
+                local base = Fx.liftBase or rawPos
+                if safe then
+                    local ang = (i / math.max(n, 1)) * math.pi * 2 + OrbitAngle * 0.5
+                    goal = Vector3.new(rawPos.X + math.cos(ang) * effRadius, base.Y + 4.0 + Fx.liftRise * 0.5, rawPos.Z + math.sin(ang) * effRadius)
+                else
+                    local gx = ((i % 3) - 1) * 2.5
+                    local gz = ((math.floor(i / 3) % 3) - 1) * 2.5
+                    goal = Vector3.new(rawPos.X + gx, base.Y - 3.4 + Fx.liftRise, rawPos.Z + gz)
+                end
+            elseif State.Mode == "RAIN" then
+                local t = MeteorTick * 0.9 + i * 0.37
+                local idx = math.floor(t)
+                local phase = t - idx
+                local spread = effRadius * 1.7
+                local rx = (Fx.hash01(idx * 7 + i) - 0.5) * 2 * spread
+                local rz = (Fx.hash01(idx * 13 + i * 3) - 0.5) * 2 * spread
+                local minY = safe and (State.SafeMargin + 4.0) or -1
+                goal = tPos + Vector3.new(rx, minY + 42 * (1 - phase), rz)
+            elseif State.Mode == "SPIN" then
+                local ang = OrbitAngle * (safe and 3.5 or 7) + (i / math.max(n, 1)) * math.pi * 2
+                local rad = safe and effRadius or 3.2
+                goal = tPos + Vector3.new(math.cos(ang) * rad, (safe and 3.5 or 0) + (i % 3) * 1.1, math.sin(ang) * rad)
+            elseif State.Mode == "SANDWICH" then
+                local squash = 0.5 + 0.5 * math.sin(OrbitAngle * 0.8)
+                local gap = (safe and (State.SafeMargin + 3.5) or 1.2) + squash * 7
+                local j = math.floor((i - 1) / 2)
+                local gx = ((j % 4) - 1.5) * 2.8
+                local gz = ((math.floor(j / 4) % 4) - 1.5) * 2.8
+                if i % 2 == 0 then
+                    goal = tPos + Vector3.new(gx, gap + 4.0, gz)
+                else
+                    goal = safe and (tPos + Vector3.new(gx + effRadius, 5.0 + squash * 4, gz)) or (tPos + Vector3.new(gx, 0.5 - gap, gz))
+                end
+            elseif State.Mode == "HEART" then
+                local t = (i / math.max(n, 1)) * math.pi * 2
+                local hx = 16 * math.sin(t) ^ 3
+                local hy = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+                local s = State.Radius * 0.28
+                local rot = OrbitAngle * 0.35
+                local x = hx * s
+                goal = tPos + Vector3.new(x * math.cos(rot), hy * s + 18, x * math.sin(rot))
+            end
+        end
+
+        if goal then
+            if State.TargetDist ~= 0 then
+                local flat = Vector3.new(goal.X - tPos.X, 0, goal.Z - tPos.Z)
+                if flat.Magnitude > 0.1 then
+                    goal = goal + flat.Unit * State.TargetDist
+                end
+            end
+            if State.HeightOffset ~= 0 then
+                goal = goal + Vector3.new(0, State.HeightOffset, 0)
+            end
+        end
+
+        if goal and not item.owned then
+            item.align.MaxForce = 0
+            item.align.Position = item.part.Position
+        elseif goal then
+            item.align.MaxForce = math.huge
+            local partPos = item.part.Position
+            local nearPlayer = false
+
+            if safe then
+                local horizToGoal = Vector3.new(goal.X - partPos.X, 0, goal.Z - partPos.Z).Magnitude
+                if horizToGoal > 18 then
+                    local highY = math.max(goal.Y, rawPos.Y + State.SafeMargin + 10.0)
+                    goal = Vector3.new(goal.X, highY, goal.Z)
+                end
+                goal, nearPlayer = applyPlayerAvoidance(goal, partPos, item.halfSize, playerPositions)
+            end
+
+            item.align.Position = goal
+            pcall(function()
+                local diff = goal - partPos
+                local dist = diff.Magnitude
+                if dist > 0.05 then
+                    local spd
+                    if safe then
+                        local maxSpd = nearPlayer and 95 or 190
+                        spd = math.min(dist * 9.5, maxSpd)
+                    else
+                        spd = (dist > 14) and math.min(dist * 11, 450) or (dist * 15)
+                    end
+                    item.part.AssemblyLinearVelocity = diff.Unit * spd + (tVel or Vector3.zero) * (safe and 0.25 or 0.5)
+                else
+                    item.part.AssemblyLinearVelocity = tVel or Vector3.zero
+                end
+                if stopSpin then
+                    item.part.AssemblyAngularVelocity = Vector3.zero
+                end
+            end)
+        end
+    end
+end
+
+trackConn(RunService.Stepped:Connect(function()
+    if _G.__NDSRemoteTroll_RunId ~= MY_RUN_ID then return end
+    if (CloakActive or ClaimingGhost) and ActiveHidePos then
+        enforceUndergroundLock(ActiveHidePos)
+    end
+    if State.Mode == "NONE" and not CloakActive and not ClaimingGhost then return end
+    claimNetworkEveryFrame()
+end))
+
+trackConn(RunService.Heartbeat:Connect(stepControlledParts))
+
+-- v25: เลือกจุดเกาะ = กองที่โดนแย่งก่อน ถ้าไม่มีก็อยู่กลางกลุ่มเศษที่ถืออยู่
+Fx.campPoint = function()
+    if State.Carry then
+        -- วนเก็บทุกกองที่ยังไม่ได้สิทธิ์ ครบแล้วอยู่กับที่
+        local piles = findHotDebrisClusters(10)
+        if #piles > 0 then
+            Fx.campIdx = (Fx.campIdx or 0) % #piles + 1
+            return piles[Fx.campIdx]
+        end
+        return CloakRoamPos
+    end
+    if Diag.moving == 0 then
+        -- ไม่ได้สักชิ้น: กองใหญ่สุดอาจมีคนคุมอยู่ ให้วนลองกองอื่น
+        local piles = findHotDebrisClusters(5)
+        if #piles > 0 then
+            Fx.campIdx = (Fx.campIdx or 0) % #piles + 1
+            return piles[Fx.campIdx]
+        end
+    end
+    if Diag.stuck >= 3 then
+        local spots = findHotDebrisClusters(1)
+        if spots[1] then return spots[1] end
+    end
+    local sum, n = Vector3.zero, 0
+    for p, data in pairs(Controlled) do
+        if p.Parent and data.owned then
+            sum = sum + p.Position
+            n = n + 1
+        end
+    end
+    if n > 0 then return sum / n end
+    return nil -- ยังไม่มีเศษ: ไปอยู่ที่เป้าตามเดิม
+end
+
+task.spawn(function()
+    local lastGhost = 0
+    while _G.__NDSRemoteTroll_RunId == MY_RUN_ID do
+        if State.Mode ~= "NONE" then
+            pcall(updateOwnStats)
+            scanNDSDebrisFar()
+            local now = os.clock()
+
+            if CloakActive and State.HardClaim then
+                -- ค้างจุดละอย่างน้อย 1.2 วิ ให้เซิร์ฟมีเวลาโอนสิทธิ์
+                if (now - CloakLastPick) >= (State.Carry and 1.0 or (Diag.moving == 0) and 2.5 or 1.2) then
+                    CloakRoamPos = Fx.campPoint()
+                    CloakLastPick = now
+                end
+            elseif CloakActive then
+                -- แวบไปเก็บเฉพาะตอนที่ยังบินไม่ถึง 10 ชิ้นเท่านั้น! พอได้ครบแล้วให้อยู่นิ่งใต้เท้าเป้าตลอด ห้ามแวบหนีเด็ดขาด
+                if (Diag.moving < 10 or Diag.lost >= 3) and Diag.stuck >= 2 and (now - CloakLastPick) >= 3.5 then
+                    local spots = findHotDebrisClusters(1)
+                    if spots[1] then
+                        CloakRoamPos = spots[1]
+                        CloakLastPick = now
+                    end
+                elseif CloakRoamPos and (now - CloakLastPick) >= 0.60 then
+                    CloakRoamPos = nil
+                end
+            elseif State.AutoGhostClaim and ((Diag.moving < 10 and Diag.stuck >= 3) or Diag.lost >= 3) and (now - lastGhost) >= 2.5 then
+                lastGhost = now
+                ghostClaimOwnership()
+            end
+
+            refreshStatus()
+            task.wait(0.35)
+        else
+            if os.clock() - (Fx.countAt or 0) >= 2 then
+                Fx.countAt = os.clock()
+                local total, mine = 0, 0
+                for _, obj in ipairs(workspace:GetDescendants()) do
+                    if obj:IsA("BasePart") and isLooseDebris(obj) then
+                        total = total + 1
+                        if checkPartOwned(obj) == true then mine = mine + 1 end
+                    end
+                end
+                Fx.count = { total = total, mine = mine }
+                pcall(refreshStatus)
+            end
+            task.wait(0.3)
+        end
+    end
+end)
+
+-- v30: ออโต้ เก็บ -> ขึ้นรูป -> หลุดเยอะค่อยเก็บใหม่
+task.spawn(function()
+    local formed, since, best, bestAt, lastMode = nil, 0, 0, 0, "NONE"
+    while _G.__NDSRemoteTroll_RunId == MY_RUN_ID do
+        task.wait(0.5)
+        local now = os.clock()
+        if State.Mode ~= lastMode then
+            lastMode, formed, best, bestAt = State.Mode, nil, 0, now
+        end
+        if not State.AutoForm then
+            formed, best, bestAt = nil, 0, now
+        elseif State.Mode == "NONE" then
+            if State.Carry then Fx.setCarrySwitch(false) end
+        else
+            local goalCount = math.min(State.FormAt, State.MaxParts)
+            if State.Carry then
+                if Diag.moving > best then best, bestAt = Diag.moving, now end
+                -- ครบเป้า หรือ 15 วิแล้วไม่เพิ่ม ก็ขึ้นรูปเท่าที่มี
+                if Diag.moving >= goalCount or (best > 0 and now - bestAt > 15) then
+                    formed, since = math.max(Diag.moving, 1), now
+                    Fx.setCarrySwitch(false)
+                end
+            elseif (not formed and Diag.moving < goalCount)
+                or (formed and now - since > 8 and Diag.moving < formed * 0.5) then
+                formed, best, bestAt = nil, 0, now
+                Fx.setCarrySwitch(true)
+            elseif not formed then
+                formed, since = Diag.moving, now
+            end
+        end
+    end
+end)
+
+-- วัดปิงทุก 1 วิ เอาไปชดเชยตำแหน่งเป้า
+task.spawn(function()
+    while _G.__NDSRemoteTroll_RunId == MY_RUN_ID do
+        local ok, v = pcall(function()
+            return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+        end)
+        if ok and type(v) == "number" then
+            PingLead = math.clamp(v / 1000 * 0.75, 0.02, 0.30)
+        end
+        task.wait(1)
+    end
+end)
+
+-- Watchdog: เช็กว่าเศษหลุดทุก 0.12 วิ (ลูปสแกนหลักช้ากว่ามาก) แล้วชิงคืนเฉพาะกองที่เศษร่วง ไม่กวาดทุกจุด
+task.spawn(function()
+    local lastRecall = 0
+    while _G.__NDSRemoteTroll_RunId == MY_RUN_ID do
+        if State.Mode ~= "NONE" and not ClaimingGhost then
+            pcall(updateOwnStats)
+            local now = os.clock()
+            if Diag.lost >= 2 and (now - lastRecall) >= 1.5 and not (CloakActive and State.HardClaim) then
+                if CloakActive then
+                    if (now - CloakLastPick) >= 1.5 then
+                        local spots = findHotDebrisClusters(1)
+                        if spots[1] then
+                            CloakRoamPos = spots[1]
+                            CloakLastPick = now
+                            lastRecall = now
+                        end
+                    end
+                elseif State.AutoGhostClaim then
+                    lastRecall = now
+                    ghostClaimOwnership(nil, false, 2)
+                end
+            end
+            task.wait(0.12)
+        else
+            task.wait(0.3)
+        end
+    end
+end)
+
+trackConn(LocalPlayer.CharacterAdded:Connect(function()
+    CloakActive = false
+    CloakRoamPos = nil
+    task.wait(0.6)
+    applyNoFallDamage()
+    if State.PermanentVoidCloak or State.HardClaim then
+        setPermanentVoidCloak(true)
+    else
+        syncCameraSubject()
+    end
+end))
+
+UiReady = true
+applyNoFallDamage()
+switchTab("Remote")
+rebuildPlayerList()
+refreshStatus()
