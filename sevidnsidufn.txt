@@ -1,6 +1,3 @@
-ไฟล์เต็มครบทั้งหมดครับ:
-
-```lua
 -- NDS Hub · Clean Edition (ไฟล์เดียว · Roblox Luau · Delta)
 -- รวม:
 --   1) จบรอบกลับหอปกติ (ไม่ดึงลงใต้ดิน) + เข้ากันได้กับโหมดหายตัว
@@ -3819,4 +3816,3 @@ src = src .. "\n" .. _G.__NDSCam .. "\n" .. _G.__NDSHelp .. "\n" .. _G.__NDSInvi
 ]==]
 patch = patch:sub(1, at - 1) .. add .. patch:sub(at)
 assert(loadstring(patch))()
-```
