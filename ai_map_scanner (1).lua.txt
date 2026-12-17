@@ -1,0 +1,289 @@
+--[[
+  AI Map Scanner (สำหรับ Delta)
+  สแกนแมพ -> ส่งให้ AI (Gemini หรือ DeepSeek) -> ได้สคริปต์กลับมา -> กดรันได้เลย
+  วิธีใช้: รันสคริปต์ แล้ววาง API key ในช่องบนหน้าต่าง (ไม่ต้องแก้โค้ด ไม่มี key ในไฟล์นี้)
+]]
+
+local CONFIG = {
+    PROVIDER = "gemini",                       -- เลือก "gemini" หรือ "deepseek"
+    API_KEY = "",                              -- ปล่อยว่างไว้ ใส่ key ในหน้าต่างเกมแทน
+    MODELS = {                                 -- ถ้า error ว่าไม่เจอโมเดล ให้เปลี่ยนชื่อตรงนี้
+        gemini = "gemini-3.7-flash",
+        deepseek = "deepseek-flash",
+    },
+    MAX_LINES = 350,                           -- จำกัดจำนวนบรรทัดข้อมูลแมพที่ส่งไป
+}
+
+local SYSTEM_PROMPT = [[
+You write Roblox Luau scripts that run client-side in an executor (Delta).
+You receive MAP DATA scanned from the game and a GOAL from the user.
+Rules:
+- Output ONLY raw Lua code. No markdown, no code fences, no explanations.
+- Use only object names/paths that appear in MAP DATA. Never invent paths.
+- Use game.Players.LocalPlayer, wrap risky calls in pcall, use task.wait in loops.
+- Add short comments in Thai.
+]]
+
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local lp = Players.LocalPlayer
+local httpReq = (syn and syn.request) or (http and http.request) or http_request or request
+
+----------------------------------------------------------------
+-- 1) สแกนแมพ
+----------------------------------------------------------------
+local function v3(p)
+    return ("%d,%d,%d"):format(p.X, p.Y, p.Z)
+end
+
+local function posOf(inst)
+    if inst:IsA("BasePart") then return v3(inst.Position) end
+    local p = inst.Parent
+    if p and p:IsA("BasePart") then return v3(p.Position) end
+    if p and p:IsA("Model") then return v3(p:GetPivot().Position) end
+    return "?"
+end
+
+local function scanMap()
+    local out = {}
+    local function add(s)
+        if #out < CONFIG.MAX_LINES then out[#out + 1] = s end
+    end
+
+    local char = lp.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    add("PLACE_ID: " .. game.PlaceId)
+    add("PLAYER_POS: " .. (root and v3(root.Position) or "?"))
+
+    add("-- WORKSPACE TOP-LEVEL")
+    for _, c in ipairs(workspace:GetChildren()) do
+        if not c:IsA("Terrain") and not c:IsA("Camera") and not Players:GetPlayerFromCharacter(c) then
+            add(c.ClassName .. " | " .. c.Name .. " | children=" .. #c:GetChildren())
+        end
+    end
+
+    add("-- INTERACTIVE OBJECTS")
+    for _, d in ipairs(workspace:GetDescendants()) do
+        local cn = d.ClassName
+        if cn == "ProximityPrompt" then
+            add(("ProximityPrompt | %s | action=%s | pos=%s"):format(d:GetFullName(), d.ActionText, posOf(d)))
+        elseif cn == "ClickDetector" or cn == "TouchTransmitter" or cn == "SpawnLocation"
+            or cn == "Seat" or cn == "VehicleSeat" then
+            add(cn .. " | " .. d:GetFullName() .. " | pos=" .. posOf(d))
+        elseif cn == "Humanoid" and not Players:GetPlayerFromCharacter(d.Parent) then
+            add("NPC | " .. d.Parent:GetFullName() .. " | pos=" .. posOf(d))
+        end
+    end
+
+    add("-- REMOTES")
+    for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+            add(d.ClassName .. " | " .. d:GetFullName())
+        end
+    end
+
+    return table.concat(out, "\n")
+end
+
+----------------------------------------------------------------
+-- 2) ถาม AI (Gemini / DeepSeek)
+----------------------------------------------------------------
+local function askAI(goal, mapInfo)
+    if not httpReq then return nil, "executor นี้ไม่รองรับ request" end
+
+    local provider = CONFIG.PROVIDER
+    local model = CONFIG.MODELS[provider]
+    if not model then return nil, "PROVIDER ต้องเป็น gemini หรือ deepseek" end
+
+    local userText = "MAP DATA:\n" .. mapInfo .. "\n\nGOAL: " .. goal
+    local url, headers, body
+
+    if provider == "deepseek" then
+        url = "https://api.deepseek.com/chat/completions"
+        headers = {
+            ["Content-Type"] = "application/json",
+            ["Authorization"] = "Bearer " .. CONFIG.API_KEY,
+        }
+        body = HttpService:JSONEncode({
+            model = model,
+            messages = {
+                { role = "system", content = SYSTEM_PROMPT },
+                { role = "user", content = userText },
+            },
+            stream = false,
+        })
+    else
+        url = ("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s")
+            :format(model, CONFIG.API_KEY)
+        headers = { ["Content-Type"] = "application/json" }
+        body = HttpService:JSONEncode({
+            systemInstruction = { parts = { { text = SYSTEM_PROMPT } } },
+            contents = { { role = "user", parts = { { text = userText } } } },
+        })
+    end
+
+    local res = httpReq({ Url = url, Method = "POST", Headers = headers, Body = body })
+    if not res or not res.Body then return nil, "ไม่มีผลตอบกลับ" end
+
+    local okJ, data = pcall(HttpService.JSONDecode, HttpService, res.Body)
+    if not okJ then return nil, "อ่านผลตอบกลับไม่ได้ (HTTP " .. tostring(res.StatusCode) .. ")" end
+    if data.error then return nil, data.error.message or "API error" end
+
+    local text
+    if provider == "deepseek" then
+        local ch = data.choices and data.choices[1]
+        text = ch and ch.message and ch.message.content
+    else
+        local cand = data.candidates and data.candidates[1]
+        local part = cand and cand.content and cand.content.parts and cand.content.parts[1]
+        text = part and part.text
+    end
+    if not text then return nil, "AI ไม่ส่งโค้ดกลับมา" end
+
+    -- ลบ ```lua ... ``` เผื่อ AI ใส่มา
+    local code = text:gsub("```luau", ""):gsub("```lua", ""):gsub("```", "")
+    return code
+end
+
+----------------------------------------------------------------
+-- 3) หน้าต่าง GUI
+----------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "AIMapScanner"
+gui.ResetOnSpawn = false
+local okP, parent = pcall(function()
+    return (gethui and gethui()) or game:GetService("CoreGui")
+end)
+gui.Parent = (okP and parent) or lp:WaitForChild("PlayerGui")
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(300, 240)
+frame.Position = UDim2.fromOffset(20, 60)
+frame.BackgroundColor3 = Color3.fromRGB(25, 25, 30)
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+Instance.new("UICorner", frame)
+
+local function mk(class, props)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = frame
+    return o
+end
+
+mk("TextLabel", {
+    Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1,
+    Text = "AI Map Scanner", TextColor3 = Color3.new(1, 1, 1),
+    Font = Enum.Font.SourceSansBold, TextSize = 18,
+})
+
+local goalBox = mk("TextBox", {
+    Position = UDim2.fromOffset(10, 66), Size = UDim2.new(1, -20, 0, 60),
+    BackgroundColor3 = Color3.fromRGB(45, 45, 55), TextColor3 = Color3.new(1, 1, 1),
+    PlaceholderText = "บอกว่าอยากได้สคริปต์ทำอะไร...", Text = "",
+    TextWrapped = true, ClearTextOnFocus = false, MultiLine = true,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    Font = Enum.Font.SourceSans, TextSize = 15,
+})
+
+local statusLbl = mk("TextLabel", {
+    Position = UDim2.fromOffset(10, 130), Size = UDim2.new(1, -20, 0, 48),
+    BackgroundTransparency = 1, TextColor3 = Color3.fromRGB(180, 220, 255),
+    Text = "พร้อมแล้ว พิมพ์เป้าหมายแล้วกด สร้าง", TextWrapped = true,
+    TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    Font = Enum.Font.SourceSans, TextSize = 14,
+})
+
+local function setStatus(t) statusLbl.Text = t end
+
+-- key เซฟไว้ในเครื่องคุณเท่านั้น (ไฟล์ ai_map_key_<ชื่อ>.txt ในโฟลเดอร์ workspace ของ executor)
+local function keyFile() return "ai_map_key_" .. CONFIG.PROVIDER .. ".txt" end
+local function loadKey()
+    local ok, k = pcall(function()
+        if isfile and readfile and isfile(keyFile()) then return readfile(keyFile()) end
+    end)
+    return (ok and k) or ""
+end
+
+local provBtn = mk("TextButton", {
+    Position = UDim2.fromOffset(10, 30), Size = UDim2.fromOffset(90, 30),
+    BackgroundColor3 = Color3.fromRGB(70, 70, 85), TextColor3 = Color3.new(1, 1, 1),
+    Text = CONFIG.PROVIDER, Font = Enum.Font.SourceSansBold, TextSize = 15,
+})
+
+local keyBox = mk("TextBox", {
+    Position = UDim2.fromOffset(106, 30), Size = UDim2.new(1, -116, 0, 30),
+    BackgroundColor3 = Color3.fromRGB(45, 45, 55), TextColor3 = Color3.new(1, 1, 1),
+    PlaceholderText = "วาง API key ที่นี่", Text = loadKey(),
+    ClearTextOnFocus = false, ClipsDescendants = true,
+    TextXAlignment = Enum.TextXAlignment.Left, Font = Enum.Font.SourceSans, TextSize = 14,
+})
+
+provBtn.MouseButton1Click:Connect(function()
+    CONFIG.PROVIDER = (CONFIG.PROVIDER == "gemini") and "deepseek" or "gemini"
+    provBtn.Text = CONFIG.PROVIDER
+    keyBox.Text = loadKey()
+    setStatus("เปลี่ยนเป็น " .. CONFIG.PROVIDER .. " แล้ว ใส่ key ของเจ้านี้ในช่อง")
+end)
+
+local function btn(text, x, color)
+    return mk("TextButton", {
+        Position = UDim2.fromOffset(x, 190), Size = UDim2.fromOffset(88, 40),
+        BackgroundColor3 = color, TextColor3 = Color3.new(1, 1, 1),
+        Text = text, Font = Enum.Font.SourceSansBold, TextSize = 16,
+    })
+end
+
+local genBtn = btn("สร้าง", 10, Color3.fromRGB(60, 130, 90))
+local runBtn = btn("รัน", 106, Color3.fromRGB(60, 90, 160))
+local copyBtn = btn("คัดลอก", 202, Color3.fromRGB(110, 80, 150))
+
+local lastCode, busy = nil, false
+
+genBtn.MouseButton1Click:Connect(function()
+    if busy then return end
+    local goal = goalBox.Text
+    if goal == "" then setStatus("พิมพ์เป้าหมายก่อนนะ") return end
+    local key = keyBox.Text:gsub("%s", "")
+    if key == "" then setStatus("ใส่ API key ในช่องด้านบนก่อนนะ") return end
+    CONFIG.API_KEY = key
+    pcall(writefile, keyFile(), key)
+
+    busy = true
+    task.spawn(function()
+        local ok, e = pcall(function()
+            setStatus("กำลังสแกนแมพ...")
+            local info = scanMap()
+            setStatus("กำลังถาม AI... (ข้อมูลแมพ " .. #info .. " ตัวอักษร)")
+            local code, err = askAI(goal, info)
+            if not code then setStatus("พลาด: " .. tostring(err)) return end
+            lastCode = code
+            pcall(writefile, "ai_generated.lua", code)
+            setStatus("ได้สคริปต์แล้ว (" .. #code .. " ตัวอักษร) กด รัน หรือ คัดลอก ไปอ่านก่อนได้")
+        end)
+        busy = false
+        if not ok then setStatus("error: " .. tostring(e)) end
+    end)
+end)
+
+runBtn.MouseButton1Click:Connect(function()
+    if not lastCode then setStatus("ยังไม่มีสคริปต์ กด สร้าง ก่อน") return end
+    local fn, err = loadstring(lastCode)
+    if not fn then setStatus("โค้ดผิดพลาด: " .. tostring(err)) return end
+    task.spawn(function()
+        local ok, e = pcall(fn)
+        setStatus(ok and "รันแล้ว" or ("รันไม่ผ่าน: " .. tostring(e)))
+    end)
+end)
+
+copyBtn.MouseButton1Click:Connect(function()
+    if not lastCode then setStatus("ยังไม่มีสคริปต์ กด สร้าง ก่อน") return end
+    if setclipboard then
+        setclipboard(lastCode)
+        setStatus("คัดลอกแล้ว (และเซฟเป็น ai_generated.lua ในโฟลเดอร์ workspace ของ Delta)")
+    else
+        setStatus("executor นี้ไม่มี setclipboard ดูไฟล์ ai_generated.lua แทน")
+    end
+end)
