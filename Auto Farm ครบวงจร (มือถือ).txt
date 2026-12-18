@@ -1,0 +1,760 @@
+-- =========================================================
+-- สคริปต์ฟาร์มครบวงจร (ตัดต้นไม้ -> เก็บผลไม้ -> ป้อนตู้ฟัก)
+-- ออกแบบให้ขนาดกะทัดรัดสำหรับมือถือ ใช้งานผ่านหน้าต่าง UI
+-- ไม่ใช้ RemoteEvent และไม่แตะปุ่มเสีย Robux (StealPrompt)
+-- =========================================================
+
+-- [ตั้งค่าที่ปรับได้เอง]
+local CONFIG = {
+	TargetIncubatorSlot = 1,   -- เลือกตู้ฟักเริ่มต้น (1 ถึง 4)
+	TargetZone = 0,            -- โซนที่อยากตัดต้นไม้ (0 = ทุกโซนที่โหลดอยู่, หรือใส่เลข 1-25)
+	PrioritySpecialTree = true,-- true = เลือกตัดต้นที่ติด Mutation หรือ Giant ก่อน
+	PreferSpecialFruit = true, -- true = ถ้ามีผลไม้ติด Mutation/Giant ให้เก็บก่อนผลไม้ปกติ
+	FruitFilter = "All",       -- "All" = เก็บทุกผลไม้ (เรียง XP สูงสุดก่อน), "Special" = เฉพาะติดสถานะพิเศษ/Giant
+	StopEggXP = 0,             -- หยุดป้อนเมื่อ EggXP ถึงค่านี้ (0 = ป้อนเรื่อยๆ ไม่หยุด, เช่นใส่ 250000000)
+	ChopDelay = 0.25,          -- หน่วงเวลาต่อการแกว่งขวาน 1 ครั้ง (วินาที)
+	LoopDelay = 0.2,           -- หน่วงเวลารอบการทำงานหลัก (วินาที)
+}
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local lp = Players.LocalPlayer
+
+-- สถานะการทำงานของสคริปต์
+local state = {
+	running = true,
+	autoFull = false,        -- ตัดต้นไม้ + เก็บผลไม้ + ป้อนตู้
+	autoCollectFeed = false, -- เก็บผลไม้ + ป้อนตู้อย่างเดียว
+	targetSlot = CONFIG.TargetIncubatorSlot,
+	filterMode = CONFIG.FruitFilter,
+	statusText = "พร้อมทำงาน",
+}
+
+local connections = {}
+
+-- ---------------------------------------------------------
+-- ฟังก์ชันช่วยเหลือพื้นฐาน
+-- ---------------------------------------------------------
+local function formatNum(n)
+	n = tonumber(n) or 0
+	if n >= 1e9 then
+		return string.format("%.2fB", n / 1e9)
+	elseif n >= 1e6 then
+		return string.format("%.2fM", n / 1e6)
+	elseif n >= 1e3 then
+		return string.format("%.1fK", n / 1e3)
+	end
+	return tostring(math.floor(n))
+end
+
+local function getCharParts()
+	local char = lp.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hum or not hrp or hum.Health <= 0 then
+		return nil, nil, nil
+	end
+	return char, hum, hrp
+end
+
+-- วาร์ปตัวละครอย่างปลอดภัย พร้อมรีเซ็ตแรงเหวี่ยง
+local function safeTP(targetCFrame)
+	local _, _, hrp = getCharParts()
+	if not hrp or not targetCFrame then
+		return false
+	end
+	pcall(function()
+		hrp.AssemblyLinearVelocity = Vector3.zero
+		hrp.AssemblyAngularVelocity = Vector3.zero
+		hrp.CFrame = targetCFrame
+	end)
+	return true
+end
+
+-- สั่งกด ProximityPrompt โดยไม่ใช้ Remote
+local function triggerPrompt(prompt)
+	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then
+		return false
+	end
+	if type(fireproximityprompt) == "function" then
+		local ok = pcall(fireproximityprompt, prompt)
+		if ok then
+			return true
+		end
+	end
+	local ok = pcall(function()
+		prompt:InputHoldBegin()
+		task.wait(math.max(prompt.HoldDuration, 0) + 0.12)
+		prompt:InputHoldEnd()
+	end)
+	return ok
+end
+
+-- ตรวจว่าวัตถุติด Mutation พิเศษ หรือ Giant หรือไม่
+local function isSpecial(inst)
+	if not inst then
+		return false
+	end
+	local giant = tonumber(inst:GetAttribute("Giant")) or 0
+	if giant > 0 then
+		return true
+	end
+	local mut = inst:GetAttribute("Mutation")
+	if mut ~= nil and tostring(mut) ~= "" and tostring(mut) ~= "Normal" then
+		return true
+	end
+	return false
+end
+
+-- ---------------------------------------------------------
+-- ระบบค้นหาฐาน ตู้ฟัก ผลไม้ และต้นไม้ (ตามโครงสร้างจริงจากผลสแกน)
+-- ---------------------------------------------------------
+local function findMyPlot()
+	local plots = Workspace:FindFirstChild("Plots")
+	if not plots then
+		return nil
+	end
+	for _, p in ipairs(plots:GetChildren()) do
+		if p:GetAttribute("OwnerUserId") == lp.UserId or p:GetAttribute("OwnerName") == lp.Name then
+			return p
+		end
+	end
+	return nil
+end
+
+local function getIncubator(slotNum)
+	local plot = findMyPlot()
+	if not plot then
+		return nil, "ไม่พบฐานของเรา"
+	end
+	local incFolder = plot:FindFirstChild("Incubators")
+	if not incFolder then
+		return nil, "ไม่พบโฟลเดอร์ Incubators"
+	end
+	local inc = incFolder:FindFirstChild("Incubator" .. tostring(slotNum))
+	if not inc then
+		return nil, "ไม่พบ Incubator" .. tostring(slotNum)
+	end
+	if inc:GetAttribute("Locked") == true then
+		return nil, "ตู้ " .. tostring(slotNum) .. " ยังล็อกอยู่"
+	end
+	return inc, nil
+end
+
+-- ดึงเฉพาะปุ่ม EggPrompt (ไม่แตะ StealPrompt เด็ดขาด)
+local function getEggPrompt(inc)
+	if not inc then
+		return nil, nil
+	end
+	local panel = inc:FindFirstChild("ControlPanel")
+	if not panel then
+		return nil, nil
+	end
+	local att = panel:FindFirstChild("PromptAttachment")
+	local prompt = att and att:FindFirstChild("EggPrompt")
+	if prompt and prompt:IsA("ProximityPrompt") then
+		return prompt, panel
+	end
+	return nil, panel
+end
+
+local function isFruitTool(tool)
+	return tool ~= nil and tool:IsA("Tool") and tool:GetAttribute("Fruit") ~= nil
+end
+
+local function findFruitTool()
+	local char = lp.Character
+	if char then
+		for _, c in ipairs(char:GetChildren()) do
+			if isFruitTool(c) then
+				return c, true
+			end
+		end
+	end
+	local bp = lp:FindFirstChild("Backpack")
+	if bp then
+		for _, c in ipairs(bp:GetChildren()) do
+			if isFruitTool(c) then
+				return c, false
+			end
+		end
+	end
+	return nil, false
+end
+
+local function equipAxe()
+	local char, hum = getCharParts()
+	if not char or not hum then
+		return nil
+	end
+	local held = char:FindFirstChild("Axe")
+	if held and held:IsA("Tool") then
+		return held
+	end
+	local bp = lp:FindFirstChild("Backpack")
+	local bagAxe = bp and bp:FindFirstChild("Axe")
+	if bagAxe and bagAxe:IsA("Tool") then
+		pcall(function()
+			hum:EquipTool(bagAxe)
+		end)
+		task.wait(0.15)
+		return char:FindFirstChild("Axe")
+	end
+	return nil
+end
+
+-- ---------------------------------------------------------
+-- ขั้นตอนที่ 1: ป้อนผลไม้ที่ถืออยู่ลงตู้ฟัก
+-- ---------------------------------------------------------
+local function feedHeldFruit()
+	local fruitTool, inHand = findFruitTool()
+	if not fruitTool then
+		return false
+	end
+
+	local inc, errMsg = getIncubator(state.targetSlot)
+	if not inc then
+		state.statusText = errMsg or "ตู้ฟักไม่พร้อม"
+		task.wait(0.5)
+		return false
+	end
+
+	-- เช็กเป้าหมาย EggXP ถ้าตั้งไว้แล้วถึงเป้า ให้หยุดฟาร์มเพื่อให้ผู้เล่นไปกดฟักเอง
+	if CONFIG.StopEggXP > 0 then
+		local curXP = tonumber(inc:GetAttribute("EggXP")) or 0
+		if curXP >= CONFIG.StopEggXP then
+			state.autoFull = false
+			state.autoCollectFeed = false
+			state.statusText = "ถึงเป้า EggXP แล้ว! หยุดรอฟัก"
+			return false
+		end
+	end
+
+	-- ถ้าผลไม้อยู่ในกระเป๋า ให้กดถือขึ้นมาก่อน
+	if not inHand then
+		local _, hum = getCharParts()
+		if hum then
+			pcall(function()
+				hum:EquipTool(fruitTool)
+			end)
+			task.wait(0.2)
+		end
+	end
+
+	local prompt, panel = getEggPrompt(inc)
+	if not prompt or not panel then
+		state.statusText = "ไม่พบปุ่ม EggPrompt ของตู้ " .. tostring(state.targetSlot)
+		return false
+	end
+
+	state.statusText = "วาร์ปป้อน " .. tostring(fruitTool.Name) .. " -> ตู้ " .. tostring(state.targetSlot)
+	safeTP(panel.CFrame * CFrame.new(0, 3, 4))
+
+	-- รอให้ปุ่มเปลี่ยนเป็น Feed ก่อนกด (ป้องกันไม่ให้เผลอไปกด Take egg)
+	local deadline = os.clock() + 1.8
+	while os.clock() < deadline and state.running do
+		if not fruitTool.Parent then
+			return true
+		end
+		local act = string.lower(tostring(prompt.ActionText or ""))
+		local obj = string.lower(tostring(prompt.ObjectText or ""))
+		local isSafeFeed = string.find(act, "feed", 1, true) ~= nil
+			and string.find(act, "steal", 1, true) == nil
+			and string.find(act, "take", 1, true) == nil
+			and string.find(obj, "r$", 1, true) == nil
+
+		if prompt.Enabled and isSafeFeed then
+			triggerPrompt(prompt)
+			task.wait(0.25)
+			if not findFruitTool() then
+				state.statusText = "ป้อนผลไม้ลงตู้ " .. tostring(state.targetSlot) .. " แล้ว"
+				return true
+			end
+		end
+		task.wait(0.1)
+	end
+
+	return false
+end
+
+-- ---------------------------------------------------------
+-- ขั้นตอนที่ 2: ค้นหาและวาร์ปเก็บผลไม้บนพื้น (GroundFruits)
+-- ---------------------------------------------------------
+local function findBestGroundFruit()
+	local gf = Workspace:FindFirstChild("GroundFruits")
+	if not gf then
+		return nil
+	end
+
+	local bestItem = nil
+	local bestSpecial = false
+	local bestXP = -1
+
+	for _, item in ipairs(gf:GetChildren()) do
+		if item:IsA("Model") then
+			local special = isSpecial(item)
+			if state.filterMode == "All" or special then
+				local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+				if prompt and prompt.Enabled then
+					local xp = tonumber(item:GetAttribute("XP")) or 0
+					local better = false
+					if not bestItem then
+						better = true
+					elseif CONFIG.PreferSpecialFruit and special ~= bestSpecial then
+						better = special
+					elseif xp > bestXP then
+						better = true
+					end
+					if better then
+						bestItem = item
+						bestSpecial = special
+						bestXP = xp
+					end
+				end
+			end
+		end
+	end
+
+	return bestItem
+end
+
+local function collectFruit(item)
+	if not item or not item.Parent then
+		return false
+	end
+	local ok, pivot = pcall(function()
+		return item:GetPivot()
+	end)
+	if not ok or not pivot then
+		return false
+	end
+
+	local fruitName = tostring(item:GetAttribute("Fruit") or item.Name)
+	state.statusText = "วาร์ปเก็บ " .. fruitName
+	safeTP(CFrame.new(pivot.Position + Vector3.new(0, 3, 0)))
+	task.wait(0.15)
+
+	local prompt = item:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt and prompt.Enabled then
+		triggerPrompt(prompt)
+		local deadline = os.clock() + 1.0
+		while os.clock() < deadline and state.running do
+			if findFruitTool() then
+				return true
+			end
+			if not item.Parent then
+				task.wait(0.15)
+				return findFruitTool() ~= nil
+			end
+			task.wait(0.1)
+		end
+	end
+	return findFruitTool() ~= nil
+end
+
+-- ---------------------------------------------------------
+-- ขั้นตอนที่ 3: ค้นหาและวาร์ปตัดต้นไม้ที่ยังยืนอยู่ (Standing)
+-- ---------------------------------------------------------
+local function findBestStandingTree()
+	local _, _, hrp = getCharParts()
+	if not hrp then
+		return nil
+	end
+	local lobby = Workspace:FindFirstChild("Lobby")
+	local tz = lobby and lobby:FindFirstChild("TreeZones")
+	if not tz then
+		return nil
+	end
+
+	local bestTree = nil
+	local bestSpecial = false
+	local bestDist = math.huge
+
+	for _, zone in ipairs(tz:GetChildren()) do
+		local zNum = tonumber(zone:GetAttribute("Zone")) or 0
+		if CONFIG.TargetZone == 0 or zNum == CONFIG.TargetZone then
+			local treesFolder = zone:FindFirstChild("Trees")
+			if treesFolder then
+				for _, tree in ipairs(treesFolder:GetChildren()) do
+					if tree:IsA("Model") and tree:GetAttribute("State") == "Standing" then
+						local hp = tonumber(tree:GetAttribute("Health")) or 0
+						if hp > 0 then
+							local refPart = tree:FindFirstChild("Hitbox") or tree:FindFirstChild("TrunkBase")
+							local pos = refPart and refPart.Position
+							if not pos then
+								local ok, piv = pcall(function()
+									return tree:GetPivot()
+								end)
+								if ok and piv then
+									pos = piv.Position
+								end
+							end
+							if pos then
+								local dist = (pos - hrp.Position).Magnitude
+								local special = isSpecial(tree)
+								local better = false
+								if not bestTree then
+									better = true
+								elseif CONFIG.PrioritySpecialTree and special ~= bestSpecial then
+									better = special
+								elseif dist < bestDist then
+									better = true
+								end
+								if better then
+									bestTree = tree
+									bestSpecial = special
+									bestDist = dist
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	return bestTree
+end
+
+local function chopTree(tree)
+	if not tree or not tree.Parent then
+		return
+	end
+	local axe = equipAxe()
+	if not axe then
+		state.statusText = "ไม่พบขวาน (Axe) ในตัว"
+		task.wait(0.5)
+		return
+	end
+
+	local refPart = tree:FindFirstChild("Hitbox") or tree:FindFirstChild("TrunkBase")
+	local treePos = refPart and refPart.Position
+	if not treePos then
+		local ok, piv = pcall(function()
+			return tree:GetPivot()
+		end)
+		if ok and piv then
+			treePos = piv.Position
+		end
+	end
+	if not treePos then
+		return
+	end
+
+	local radius = tonumber(tree:GetAttribute("TrunkRadius")) or 2.4
+	local standPos = Vector3.new(treePos.X + radius + 3.5, treePos.Y + 3.2, treePos.Z)
+	local lookTarget = Vector3.new(treePos.X, standPos.Y, treePos.Z)
+
+	safeTP(CFrame.lookAt(standPos, lookTarget))
+	local fruitName = tostring(tree:GetAttribute("Fruit") or tree.Name)
+	local hp = tonumber(tree:GetAttribute("Health")) or 0
+	state.statusText = "กำลังตัด " .. fruitName .. " (HP: " .. formatNum(hp) .. ")"
+
+	pcall(function()
+		axe:Activate()
+	end)
+	task.wait(CONFIG.ChopDelay)
+end
+
+-- ---------------------------------------------------------
+-- ลูปหลักการทำงาน
+-- ---------------------------------------------------------
+task.spawn(function()
+	while state.running do
+		if state.autoFull or state.autoCollectFeed then
+			-- 1) ถ้ามีผลไม้ในมือ/กระเป๋า เอาไปป้อนตู้ฟักก่อนทันที
+			if findFruitTool() then
+				feedHeldFruit()
+			else
+				-- 2) ถ้ามีผลไม้ตกอยู่บนพื้น วาร์ปไปเก็บแล้วป้อนเลย
+				local fruit = findBestGroundFruit()
+				if fruit then
+					if collectFruit(fruit) then
+						feedHeldFruit()
+					end
+				elseif state.autoFull then
+					-- 3) ถ้าเปิดโหมดฟาร์มครบวงจร ให้ไปตัดต้นไม้ต่อ
+					local tree = findBestStandingTree()
+					if tree then
+						chopTree(tree)
+					else
+						state.statusText = "ไม่พบต้นไม้ที่ยืนอยู่ (ลองเดินเข้าโซน)"
+						task.wait(0.6)
+					end
+				else
+					state.statusText = "รอผลไม้ตกบนพื้น..."
+					task.wait(0.4)
+				end
+			end
+			task.wait(CONFIG.LoopDelay)
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+-- ---------------------------------------------------------
+-- สร้างหน้าต่าง UI กะทัดรัดสำหรับมือถือ
+-- ---------------------------------------------------------
+local uiParent = nil
+pcall(function()
+	if type(gethui) == "function" then
+		uiParent = gethui()
+	end
+end)
+if not uiParent then
+	pcall(function()
+		uiParent = game:GetService("CoreGui")
+	end)
+end
+if not uiParent then
+	uiParent = lp:WaitForChild("PlayerGui")
+end
+
+local oldGui = uiParent:FindFirstChild("EggAutoFarmMobileUI")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "EggAutoFarmMobileUI"
+gui.ResetOnSpawn = false
+gui.Parent = uiParent
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 238, 0, 268)
+frame.Position = UDim2.new(0, 14, 0.5, -134)
+frame.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Parent = gui
+
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = frame
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(70, 76, 92)
+stroke.Thickness = 1.2
+stroke.Parent = frame
+
+-- แถบหัวเรื่อง (ลากย้ายบนมือถือได้)
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 32)
+header.BackgroundColor3 = Color3.fromRGB(32, 36, 46)
+header.BorderSizePixel = 0
+header.Parent = frame
+
+local hCorner = Instance.new("UICorner")
+hCorner.CornerRadius = UDim.new(0, 10)
+hCorner.Parent = header
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -64, 1, 0)
+title.Position = UDim2.new(0, 10, 0, 0)
+title.BackgroundTransparency = 1
+title.Text = "ฟาร์มครบวงจร (มือถือ)"
+title.TextColor3 = Color3.fromRGB(240, 244, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 26, 0, 24)
+minBtn.Position = UDim2.new(1, -58, 0, 4)
+minBtn.BackgroundColor3 = Color3.fromRGB(54, 60, 74)
+minBtn.Text = "-"
+minBtn.TextColor3 = Color3.new(1, 1, 1)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.Parent = header
+Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.new(0, 26, 0, 24)
+closeBtn.Position = UDim2.new(1, -28, 0, 4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(180, 55, 55)
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 12
+closeBtn.Parent = header
+Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
+
+local body = Instance.new("Frame")
+body.Size = UDim2.new(1, -16, 1, -40)
+body.Position = UDim2.new(0, 8, 0, 36)
+body.BackgroundTransparency = 1
+body.Parent = frame
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.Parent = body
+
+local function makeLabel(text, h, color)
+	local lb = Instance.new("TextLabel")
+	lb.Size = UDim2.new(1, 0, 0, h)
+	lb.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+	lb.BorderSizePixel = 0
+	lb.Text = text
+	lb.TextColor3 = color or Color3.fromRGB(215, 222, 235)
+	lb.Font = Enum.Font.Gotham
+	lb.TextSize = 11
+	lb.TextWrapped = true
+	lb.Parent = body
+	Instance.new("UICorner", lb).CornerRadius = UDim.new(0, 6)
+	return lb
+end
+
+local function makeButton(text, bgColor)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 30)
+	btn.BackgroundColor3 = bgColor or Color3.fromRGB(48, 54, 68)
+	btn.BorderSizePixel = 0
+	btn.Text = text
+	btn.TextColor3 = Color3.new(1, 1, 1)
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.Parent = body
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+	return btn
+end
+
+local statusLabel = makeLabel("สถานะ: พร้อมทำงาน", 26, Color3.fromRGB(160, 235, 180))
+local eggInfoLabel = makeLabel("ข้อมูลตู้ฟัก: กำลังอ่าน...", 28, Color3.fromRGB(255, 220, 140))
+
+local fullBtn = makeButton("ฟาร์มครบวงจร: ปิด")
+local collectBtn = makeButton("เก็บ+ป้อนอย่างเดียว: ปิด")
+local slotBtn = makeButton("ตู้ฟักเป้าหมาย: ตู้ " .. tostring(state.targetSlot))
+local filterBtn = makeButton("กรองผลไม้: " .. (state.filterMode == "All" and "ทั้งหมด (XP สูงก่อน)" or "เฉพาะสถานะพิเศษ/Giant"))
+local baseBtn = makeButton("วาร์ปกลับฐานตัวเอง", Color3.fromRGB(58, 96, 158))
+
+local function refreshButtons()
+	fullBtn.Text = "ฟาร์มครบวงจร: " .. (state.autoFull and "เปิด" or "ปิด")
+	fullBtn.BackgroundColor3 = state.autoFull and Color3.fromRGB(46, 152, 82) or Color3.fromRGB(48, 54, 68)
+
+	collectBtn.Text = "เก็บ+ป้อนอย่างเดียว: " .. (state.autoCollectFeed and "เปิด" or "ปิด")
+	collectBtn.BackgroundColor3 = state.autoCollectFeed and Color3.fromRGB(46, 152, 82) or Color3.fromRGB(48, 54, 68)
+
+	slotBtn.Text = "ตู้ฟักเป้าหมาย: ตู้ " .. tostring(state.targetSlot)
+	filterBtn.Text = "กรองผลไม้: " .. (state.filterMode == "All" and "ทั้งหมด (XP สูงก่อน)" or "เฉพาะสถานะพิเศษ/Giant")
+end
+
+fullBtn.MouseButton1Click:Connect(function()
+	state.autoFull = not state.autoFull
+	if state.autoFull then
+		state.autoCollectFeed = false
+		state.statusText = "เริ่มฟาร์มครบวงจร..."
+	else
+		state.statusText = "หยุดฟาร์มแล้ว"
+	end
+	refreshButtons()
+end)
+
+collectBtn.MouseButton1Click:Connect(function()
+	state.autoCollectFeed = not state.autoCollectFeed
+	if state.autoCollectFeed then
+		state.autoFull = false
+		state.statusText = "เริ่มเก็บ+ป้อนอย่างเดียว..."
+	else
+		state.statusText = "หยุดทำงานแล้ว"
+	end
+	refreshButtons()
+end)
+
+slotBtn.MouseButton1Click:Connect(function()
+	state.targetSlot = (state.targetSlot % 4) + 1
+	refreshButtons()
+end)
+
+filterBtn.MouseButton1Click:Connect(function()
+	state.filterMode = (state.filterMode == "All") and "Special" or "All"
+	refreshButtons()
+end)
+
+baseBtn.MouseButton1Click:Connect(function()
+	local plot = findMyPlot()
+	if not plot then
+		state.statusText = "ไม่พบฐานของเรา"
+		return
+	end
+	local sp = plot:FindFirstChild("Spawn") or plot:FindFirstChild("Plate")
+	if sp and sp:IsA("BasePart") then
+		safeTP(sp.CFrame + Vector3.new(0, 4, 0))
+		state.statusText = "วาร์ปกลับฐานแล้ว"
+	end
+end)
+
+-- พับ/ขยายหน้าต่าง
+local minimized = false
+minBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	body.Visible = not minimized
+	frame.Size = minimized and UDim2.new(0, 238, 0, 32) or UDim2.new(0, 238, 0, 268)
+	minBtn.Text = minimized and "+" or "-"
+end)
+
+-- ปิดสคริปต์และล้างการเชื่อมต่อทั้งหมด
+closeBtn.MouseButton1Click:Connect(function()
+	state.running = false
+	state.autoFull = false
+	state.autoCollectFeed = false
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	gui:Destroy()
+end)
+
+-- ระบบลากย้ายหน้าต่าง (รองรับสัมผัสบนมือถือและเมาส์)
+local dragging = false
+local dragStart = nil
+local startPos = nil
+
+table.insert(connections, header.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = frame.Position
+	end
+end))
+
+table.insert(connections, UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+	end
+end))
+
+table.insert(connections, UserInputService.InputEnded:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = false
+	end
+end))
+
+-- อัปเดตข้อความสถานะและค่าไข่ของตู้ที่เลือกแบบเรียลไทม์
+task.spawn(function()
+	while state.running do
+		statusLabel.Text = "สถานะ: " .. tostring(state.statusText)
+		local inc, errMsg = getIncubator(state.targetSlot)
+		if inc then
+			local xp = formatNum(inc:GetAttribute("EggXP") or 0)
+			local tier = tostring(inc:GetAttribute("EggTier") or "-")
+			local mut = tostring(inc:GetAttribute("EggMutation") or "Normal")
+			eggInfoLabel.Text = string.format("ตู้ %d [%s] XP:%s | %s", state.targetSlot, tier, xp, mut)
+		else
+			eggInfoLabel.Text = "ตู้ " .. tostring(state.targetSlot) .. ": " .. tostring(errMsg)
+		end
+		refreshButtons()
+		task.wait(0.5)
+	end
+end)
+
+print("[EggAutoFarm] โหลดสคริปต์ฟาร์มครบวงจรสำเร็จ")
