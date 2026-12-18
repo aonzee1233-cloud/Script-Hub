@@ -1,0 +1,1046 @@
+-- ============================================================
+-- Toss an Egg - Farm & Utility Script (No Direct Remote Calls)
+-- PlaceId: 128516664027669
+-- ใช้เฉพาะข้อมูลที่ตรวจเจอจริงจากไฟล์สแกน
+-- ============================================================
+
+-- ล้างสคริปรอบเก่าออกก่อน (กันรันซ้ำแล้วปุ่มหรือลูปซ้อนกัน)
+if type(_G.TossHubCleanup) == "function" then
+	pcall(_G.TossHubCleanup)
+end
+
+-- ============================================================
+-- ค่าที่ปรับได้ (แก้ไขตัวเลขด้านล่างตามต้องการ)
+-- ============================================================
+local CONFIG = {
+	TOSS_DELAY = 0.6,           -- หน่วงเวลา (วินาที) หลังจบโยนก่อนเริ่มรอบใหม่
+	METER_STOP_DELAY = 0.35,    -- หน่วงเวลา (วินาที) ก่อนหยุดแถบมิเตอร์โยนไข่
+	HATCH_DELAY = 0.4,          -- หน่วงเวลา (วินาที) หลังวาร์ปไปหน้าไข่ก่อนกดฟัก
+	HATCH_LOOP_WAIT = 1.5,      -- ตรวจหาไข่พร้อมฟักทุกกี่วินาที
+	UPGRADE_LOOP_WAIT = 2.0,    -- ตรวจและกดอัปเกรดทุกกี่วินาที
+	CLAIM_LOOP_WAIT = 3.0,      -- ตรวจรับรางวัล Index และเควสทุกกี่วินาที
+	SELL_LOOP_WAIT = 15.0,      -- ขายสัตว์เลี้ยงอัตโนมัติทุกกี่วินาที
+	WALK_SPEED = 60,            -- ความเร็ววิ่งเมื่อเปิดระบบวิ่งเร็ว (ค่าเดิมแมพคือ 30)
+	UPGRADE_LIST = { "Bench", "Size", "Grip", "Boost", "Lamp", "Luck" }, -- ลำดับอัปเกรด
+}
+
+-- ============================================================
+-- Services & ตัวแปรหลัก
+-- ============================================================
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local PlayerScripts = LocalPlayer:WaitForChild("PlayerScripts")
+
+local running = true
+local connections = {}
+local moduleCache = {}
+local warnedOnce = {}
+
+local flags = {
+	autoToss = false,
+	autoHatch = false,
+	autoUpgrade = false,
+	autoRebirth = false,
+	autoClaim = false,
+	autoSell = false,
+	antiAfk = true,
+	fastRun = false,
+	infJump = false,
+	noclip = false,
+}
+
+local savedWalkSpeed = nil
+local savedCollide = {}
+
+local function log(msg)
+	print("[TossHub] " .. tostring(msg))
+end
+
+local function logOnce(key, msg)
+	if not warnedOnce[key] then
+		warnedOnce[key] = true
+		warn("[TossHub] " .. tostring(msg))
+	end
+end
+
+local function addConn(conn)
+	if conn then
+		table.insert(connections, conn)
+	end
+	return conn
+end
+
+-- ============================================================
+-- ฟังก์ชันช่วยพื้นฐาน (ไม่ยิง RemoteEvent ตรงๆ)
+-- ============================================================
+local function getTossModule(name)
+	if moduleCache[name] then
+		return moduleCache[name]
+	end
+	local folder = PlayerScripts:FindFirstChild("TossClient")
+	local mod = folder and folder:FindFirstChild(name)
+	if mod and mod:IsA("ModuleScript") then
+		local ok, res = pcall(require, mod)
+		if ok and type(res) == "table" then
+			moduleCache[name] = res
+			return res
+		end
+	end
+	return nil
+end
+
+local function fireButton(btn)
+	if not btn then
+		return false
+	end
+
+	local function trySignal(sig)
+		if not sig then
+			return false
+		end
+		if typeof(getconnections) == "function" then
+			local ok, conns = pcall(getconnections, sig)
+			if ok and type(conns) == "table" and #conns > 0 then
+				if typeof(firesignal) == "function" then
+					local fOk = pcall(firesignal, sig)
+					if fOk then
+						return true
+					end
+				end
+				for _, c in ipairs(conns) do
+					if type(c.Function) == "function" then
+						task.spawn(c.Function)
+					end
+				end
+				return true
+			end
+		end
+		return false
+	end
+
+	if trySignal(btn.Activated) then
+		return true
+	end
+	if trySignal(btn.MouseButton1Click) then
+		return true
+	end
+	if typeof(firesignal) == "function" and btn.Activated then
+		local ok = pcall(firesignal, btn.Activated)
+		return ok
+	end
+	return false
+end
+
+local function getCharParts()
+	local char = LocalPlayer.Character
+	if not char then
+		return nil, nil, nil
+	end
+	local hum = char:FindFirstChildOfClass("Humanoid")
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	return char, hum, hrp
+end
+
+local function teleportTo(targetCF)
+	local _, _, hrp = getCharParts()
+	if not hrp or not targetCF then
+		return false
+	end
+	hrp.AssemblyLinearVelocity = Vector3.zero
+	hrp.CFrame = targetCF
+	return true
+end
+
+local function getInstanceCFrame(inst)
+	if not inst then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.CFrame
+	elseif inst:IsA("Attachment") then
+		return CFrame.new(inst.WorldPosition)
+	elseif inst:IsA("Model") then
+		local ok, cf = pcall(function()
+			return inst:GetPivot()
+		end)
+		if ok and cf then
+			return cf
+		end
+	end
+	local part = inst:FindFirstChildWhichIsA("BasePart", true)
+	if part then
+		return part.CFrame
+	end
+	return nil
+end
+
+local function getMyPlot()
+	local map = workspace:FindFirstChild("Map")
+	local plots = map and map:FindFirstChild("Plots")
+	if not plots then
+		return nil, nil
+	end
+
+	local plotNum = LocalPlayer:GetAttribute("Plot")
+	if not plotNum then
+		local stateMod = getTossModule("State")
+		if stateMod and type(stateMod.data) == "table" then
+			plotNum = stateMod.data.Plot
+		end
+	end
+	if plotNum then
+		local found = plots:FindFirstChild("Plot" .. tostring(plotNum))
+		if found then
+			return found, plotNum
+		end
+	end
+
+	for _, plot in ipairs(plots:GetChildren()) do
+		if plot:GetAttribute("Owner") == LocalPlayer.UserId then
+			local num = tonumber(string.match(plot.Name, "%d+"))
+			return plot, num
+		end
+	end
+	return nil, nil
+end
+
+local function isPlayerBusy()
+	local stateMod = getTossModule("State")
+	if stateMod then
+		if type(stateMod.tossing) == "function" and stateMod.tossing() then
+			return true
+		end
+		if stateMod.hatching == true or stateMod.lifting == true then
+			return true
+		end
+	end
+	if LocalPlayer:GetAttribute("Tossing") == true or LocalPlayer:GetAttribute("Benching") == true then
+		return true
+	end
+	return false
+end
+
+local function getButtonText(btn)
+	if not btn then
+		return ""
+	end
+	if btn:IsA("TextButton") and btn.Text ~= "" then
+		return btn.Text
+	end
+	local lbl = btn:FindFirstChild("Label") or btn:FindFirstChildWhichIsA("TextLabel", true)
+	if lbl and lbl:IsA("TextLabel") then
+		return lbl.Text or ""
+	end
+	return ""
+end
+
+-- ============================================================
+-- ระบบที่ 1: โยนไข่อัตโนมัติ (ผ่านโมดูล/ปุ่ม UI ของเกม)
+-- ============================================================
+local function stepAutoToss()
+	if isPlayerBusy() then
+		return
+	end
+
+	local tossMod = getTossModule("Toss")
+	local meterMod = getTossModule("ThrowMeter")
+
+	local started = false
+	if tossMod and type(tossMod.canStart) == "function" and type(tossMod.begin) == "function" then
+		if tossMod.canStart() then
+			local ok, res = pcall(tossMod.begin, true)
+			started = ok and res == true
+		end
+	else
+		local hud = PlayerGui:FindFirstChild("TossHud")
+		local idle = hud and hud:FindFirstChild("Idle")
+		local holder = idle and idle:FindFirstChild("TossHolder")
+		local tossBtn = holder and holder:FindFirstChild("Toss")
+		if tossBtn and tossBtn.Visible then
+			started = fireButton(tossBtn)
+		end
+	end
+
+	if not started then
+		return
+	end
+
+	-- รอแถบมิเตอร์เปิด แล้วกดหยุดตามเวลาที่ตั้งไว้
+	if meterMod and type(meterMod.isOpen) == "function" and type(meterMod.stopNow) == "function" then
+		local t0 = os.clock()
+		while running and flags.autoToss and os.clock() - t0 < 2.5 do
+			local ok, opened = pcall(meterMod.isOpen)
+			if ok and opened then
+				break
+			end
+			task.wait(0.05)
+		end
+
+		if running and flags.autoToss then
+			task.wait(CONFIG.METER_STOP_DELAY)
+			local ok, opened = pcall(meterMod.isOpen)
+			if ok and opened then
+				pcall(meterMod.stopNow)
+			end
+		end
+	else
+		logOnce("meter", "ไม่พบฟังก์ชัน ThrowMeter.stopNow จึงเริ่มโยนให้ได้อย่างเดียว")
+	end
+
+	-- รอให้โยนเสร็จรอบนี้ก่อนเริ่มรอบถัดไป
+	local waitStart = os.clock()
+	task.wait(0.4)
+	while running and flags.autoToss and isPlayerBusy() and os.clock() - waitStart < 18 do
+		task.wait(0.2)
+	end
+	task.wait(CONFIG.TOSS_DELAY)
+end
+
+-- ============================================================
+-- ระบบที่ 2: ฟักไข่ในแปลงอัตโนมัติ (วาร์ป + fireproximityprompt)
+-- ============================================================
+local function stepAutoHatch()
+	if isPlayerBusy() then
+		return
+	end
+	if typeof(fireproximityprompt) ~= "function" then
+		logOnce("prompt", "ตัวรันไม่รองรับ fireproximityprompt")
+		return
+	end
+
+	local plot = getMyPlot()
+	if not plot then
+		return
+	end
+	local slots = plot:FindFirstChild("Slots")
+	if not slots then
+		return
+	end
+
+	local readyPrompts = {}
+	for _, desc in ipairs(slots:GetDescendants()) do
+		if desc:IsA("ProximityPrompt") and desc.Enabled and desc:GetAttribute("Ready") ~= false then
+			table.insert(readyPrompts, desc)
+		end
+	end
+
+	if #readyPrompts == 0 then
+		return
+	end
+
+	local _, _, hrp = getCharParts()
+	if not hrp then
+		return
+	end
+	local originCF = hrp.CFrame
+	local moved = false
+
+	for _, prompt in ipairs(readyPrompts) do
+		if not running or not flags.autoHatch or isPlayerBusy() then
+			break
+		end
+		if prompt.Parent and prompt.Enabled and prompt:GetAttribute("Ready") ~= false then
+			local targetCF = getInstanceCFrame(prompt.Parent)
+			if targetCF then
+				teleportTo(targetCF + Vector3.new(0, 3, 0))
+				moved = true
+				task.wait(CONFIG.HATCH_DELAY)
+				if prompt.Parent and prompt.Enabled then
+					pcall(fireproximityprompt, prompt)
+					task.wait(0.35)
+				end
+			end
+		end
+	end
+
+	if moved and running then
+		teleportTo(originCF)
+	end
+end
+
+-- ============================================================
+-- ระบบที่ 3: อัปเกรดอัตโนมัติ และ Rebirth (กดปุ่ม UI ของเกม)
+-- ============================================================
+local function stepAutoUpgrade()
+	local menusGui = PlayerGui:FindFirstChild("TossMenus")
+	local upgrades = menusGui and menusGui:FindFirstChild("Upgrades")
+	local body = upgrades and upgrades:FindFirstChild("Body")
+	if not body then
+		return
+	end
+
+	if flags.autoUpgrade then
+		for _, name in ipairs(CONFIG.UPGRADE_LIST) do
+			if not running or not flags.autoUpgrade then
+				break
+			end
+			local buyBtn = nil
+			if name == "Bench" then
+				local strengthFrame = body:FindFirstChild("Strength")
+				buyBtn = strengthFrame and strengthFrame:FindFirstChild("Buy")
+			else
+				local list = body:FindFirstChild("List")
+				local row = list and list:FindFirstChild(name)
+				buyBtn = row and row:FindFirstChild("Buy")
+			end
+
+			if buyBtn then
+				local txt = string.upper(getButtonText(buyBtn))
+				if txt ~= "MAX" and string.sub(txt, 1, 5) ~= "LEVEL" then
+					fireButton(buyBtn)
+					task.wait(0.15)
+				end
+			end
+		end
+	end
+
+	if flags.autoRebirth then
+		local list = body:FindFirstChild("List")
+		local rebirthRow = list and list:FindFirstChild("Rebirth")
+		local rebirthBtn = rebirthRow and rebirthRow:FindFirstChild("Buy")
+		if rebirthBtn then
+			local txt = string.upper(getButtonText(rebirthBtn))
+			if txt ~= "MAX" then
+				fireButton(rebirthBtn)
+			end
+		end
+	end
+end
+
+-- ============================================================
+-- ระบบที่ 4: รับรางวัล Pet Index และเควสรายวันอัตโนมัติ
+-- ============================================================
+local function stepAutoClaim()
+	local menusGui = PlayerGui:FindFirstChild("TossMenus")
+
+	-- 4.1 รับรางวัล Pet Index ทั้งหมด (กดเฉพาะตอน Selectable = true คือมีรางวัลรอรับ)
+	if menusGui then
+		local petIndex = menusGui:FindFirstChild("Pet Index")
+		local totalBtn = petIndex and petIndex:FindFirstChild("Total")
+		if totalBtn and totalBtn:IsA("TextButton") and totalBtn.Selectable then
+			fireButton(totalBtn)
+			task.wait(0.3)
+		end
+
+		-- 4.2 รับรางวัลเควสรายวันในหน้าต่าง Daily Quests (ถ้าปุ่ม Claim แสดงอยู่)
+		local dailyWin = menusGui:FindFirstChild("Daily Quests")
+		local dailyBody = dailyWin and dailyWin:FindFirstChild("Body")
+		if dailyBody then
+			for _, child in ipairs(dailyBody:GetChildren()) do
+				local claimBtn = child:FindFirstChild("Claim")
+				if claimBtn and claimBtn:IsA("TextButton") and claimBtn.Visible then
+					fireButton(claimBtn)
+					task.wait(0.25)
+				end
+			end
+		end
+	end
+
+	-- 4.3 รับรางวัลเควสจากการ์ดแจ้งเตือนด้านบนเมื่อเควสเสร็จ
+	local doneGui = PlayerGui:FindFirstChild("TossQuestDone")
+	local doneCard = doneGui and doneGui:FindFirstChild("QuestDone")
+	if doneCard and doneCard.Visible then
+		local claimBtn = doneCard:FindFirstChild("Claim")
+		if claimBtn and claimBtn:IsA("TextButton") then
+			fireButton(claimBtn)
+		end
+	end
+end
+
+-- ============================================================
+-- ระบบที่ 5: ขายสัตว์เลี้ยงอัตโนมัติ (ผ่านหน้าต่าง Sell Pets ของเกม)
+-- ============================================================
+local sellingBusy = false
+local function runSellPetsOnce()
+	if sellingBusy or isPlayerBusy() then
+		return
+	end
+	sellingBusy = true
+
+	local ok, err = pcall(function()
+		local menusGui = PlayerGui:FindFirstChild("TossMenus")
+		local sellWin = menusGui and menusGui:FindFirstChild("Sell Pets")
+		if not sellWin then
+			return
+		end
+
+		local wasOpen = sellWin.Visible
+		local sellMod = getTossModule("SellPets")
+
+		if not wasOpen then
+			if sellMod and type(sellMod.open) == "function" then
+				sellMod.open()
+			else
+				local hud = PlayerGui:FindFirstChild("TossHud")
+				local idle = hud and hud:FindFirstChild("Idle")
+				local top = idle and idle:FindFirstChild("TopControls")
+				local sellBtn = top and top:FindFirstChild("Sell")
+				if sellBtn then
+					fireButton(sellBtn)
+				end
+			end
+			task.wait(0.45)
+		end
+
+		if not sellWin.Visible then
+			return
+		end
+
+		local body = sellWin:FindFirstChild("Body")
+		local emptyLbl = body and body:FindFirstChild("Empty")
+		local sellAllBtn = body and body:FindFirstChild("SellAll")
+		if not body or not sellAllBtn or (emptyLbl and emptyLbl.Visible) then
+			if not wasOpen and sellWin.Visible then
+				if sellMod and type(sellMod.open) == "function" then
+					sellMod.open()
+				end
+			end
+			return
+		end
+
+		local worth = sellAllBtn:FindFirstChild("Worth")
+		local worthVal = worth and worth:FindFirstChild("Value")
+		if worthVal and worthVal:IsA("TextLabel") and worthVal.Text == "$0" then
+			if not wasOpen and sellWin.Visible then
+				if sellMod and type(sellMod.open) == "function" then
+					sellMod.open()
+				end
+			end
+			return
+		end
+
+		-- กดปุ่ม SELL แล้วรอหน้าต่างยืนยัน (>= 0.35 วินาทีตามเงื่อนไขของเกม)
+		fireButton(sellAllBtn)
+		task.wait(0.45)
+
+		local ask = body:FindFirstChild("AreYouSure")
+		if ask and ask.Visible then
+			local box = ask:FindFirstChild("Box")
+			local yesBtn = box and box:FindFirstChild("Yes")
+			if yesBtn then
+				fireButton(yesBtn)
+				task.wait(0.35)
+			end
+		end
+
+		-- ปิดหน้าต่างกลับถ้าเดิมไม่ได้เปิดไว้
+		if not wasOpen and sellWin.Visible then
+			local title = sellWin:FindFirstChild("Title")
+			local closeBtn = title and title:FindFirstChild("Close")
+			if closeBtn then
+				fireButton(closeBtn)
+			elseif sellMod and type(sellMod.open) == "function" then
+				sellMod.open()
+			end
+		end
+	end)
+
+	if not ok then
+		warn("[TossHub] SellPets error: " .. tostring(err))
+	end
+	sellingBusy = false
+end
+
+-- ============================================================
+-- ระบบที่ 6: วาร์ปไปยังจุดที่ตรวจสอบแล้ว (ใช้ Teleport)
+-- ============================================================
+local function warpToMyPlot()
+	local plot = getMyPlot()
+	if not plot then
+		log("ไม่พบแปลงของคุณใน Map.Plots")
+		return
+	end
+	local area = plot:FindFirstChild("Area")
+	local cf = getInstanceCFrame(area or plot)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 5, 0))
+		log("วาร์ปไปที่ " .. plot.Name)
+	end
+end
+
+local function warpToKiosk(kioskName)
+	local map = workspace:FindFirstChild("Map")
+	local hub = map and map:FindFirstChild("Hub")
+	local kiosks = hub and hub:FindFirstChild("Kiosks")
+	local kiosk = kiosks and kiosks:FindFirstChild(kioskName)
+	local zone = kiosk and kiosk:FindFirstChild("Zone")
+	local cf = getInstanceCFrame(zone or kiosk)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 4, 0))
+		log("วาร์ปไปซุ้ม " .. kioskName)
+	else
+		log("ไม่พบซุ้ม " .. kioskName)
+	end
+end
+
+local function warpToPenUpgrade()
+	local _, plotNum = getMyPlot()
+	local signs = workspace:FindFirstChild("PlotSigns")
+	local sign = signs and plotNum and signs:FindFirstChild("PenUpgrade_Plot" .. tostring(plotNum))
+	local cf = getInstanceCFrame(sign)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 4, 0))
+		log("วาร์ปไปป้ายอัปเกรดแปลง")
+	else
+		log("ไม่พบป้าย PenUpgrade ของแปลงคุณ")
+	end
+end
+
+local function warpToCurlUpgrade()
+	local curlFx = workspace:FindFirstChild("CurlFx")
+	local curl1 = curlFx and curlFx:FindFirstChild("Curl1")
+	local btn = curl1 and curl1:FindFirstChild("UpgradeButton")
+	local top = btn and btn:FindFirstChild("Top")
+	local cf = getInstanceCFrame(top or btn or curl1)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 4, 0))
+		log("วาร์ปไปจุดอัปเกรดที่ยกเวท")
+	else
+		log("ไม่พบจุด CurlFx.Curl1")
+	end
+end
+
+local function warpToRowShow()
+	local rowShow = workspace:FindFirstChild("RowShow")
+	local promptPart = rowShow and rowShow:FindFirstChild("Prompt")
+	local cf = getInstanceCFrame(promptPart or rowShow)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 4, 0))
+		log("วาร์ปไป RowShow")
+	else
+		log("ไม่พบ RowShow")
+	end
+end
+
+local function warpToEventBoard()
+	local signs = workspace:FindFirstChild("PlotSigns")
+	local board = signs and signs:FindFirstChild("EventBoard")
+	local cf = getInstanceCFrame(board)
+	if cf then
+		teleportTo(cf + Vector3.new(0, 4, 0))
+		log("วาร์ปไป EventBoard")
+	else
+		log("ไม่พบ EventBoard")
+	end
+end
+
+-- ============================================================
+-- ระบบเสริม (Anti-AFK, วิ่งเร็ว, กระโดดไม่จำกัด, Noclip)
+-- ============================================================
+local function applyFastRun(enable)
+	local _, hum = getCharParts()
+	if not hum then
+		return
+	end
+	if enable then
+		if savedWalkSpeed == nil then
+			savedWalkSpeed = hum.WalkSpeed
+		end
+		hum.WalkSpeed = CONFIG.WALK_SPEED
+	else
+		if savedWalkSpeed ~= nil then
+			hum.WalkSpeed = savedWalkSpeed
+			savedWalkSpeed = nil
+		end
+	end
+end
+
+local function restoreNoclip()
+	for part, wasCollide in pairs(savedCollide) do
+		if part and part.Parent and part:IsA("BasePart") then
+			part.CanCollide = wasCollide
+		end
+	end
+	table.clear(savedCollide)
+end
+
+addConn(LocalPlayer.Idled:Connect(function()
+	if running and flags.antiAfk then
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end
+end))
+
+addConn(UserInputService.JumpRequest:Connect(function()
+	if running and flags.infJump then
+		local _, hum = getCharParts()
+		if hum and hum.Health > 0 then
+			hum:ChangeState(Enum.HumanoidStateType.Jumping)
+		end
+	end
+end))
+
+addConn(RunService.Stepped:Connect(function()
+	if not running then
+		return
+	end
+	local char, hum = getCharParts()
+	if flags.fastRun and hum and hum.WalkSpeed ~= CONFIG.WALK_SPEED then
+		if savedWalkSpeed == nil then
+			savedWalkSpeed = hum.WalkSpeed
+		end
+		hum.WalkSpeed = CONFIG.WALK_SPEED
+	end
+	if flags.noclip and char then
+		for _, part in ipairs(char:GetDescendants()) do
+			if part:IsA("BasePart") then
+				if savedCollide[part] == nil then
+					savedCollide[part] = part.CanCollide
+				end
+				part.CanCollide = false
+			end
+		end
+	end
+end))
+
+addConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+	table.clear(savedCollide)
+	savedWalkSpeed = nil
+	local hum = newChar:WaitForChild("Humanoid", 10)
+	if hum and running and flags.fastRun then
+		savedWalkSpeed = hum.WalkSpeed
+		hum.WalkSpeed = CONFIG.WALK_SPEED
+	end
+end))
+
+-- ============================================================
+-- ลูปทำงานเบื้องหลังของแต่ละระบบ
+-- ============================================================
+task.spawn(function()
+	while running do
+		if flags.autoToss then
+			local ok, err = pcall(stepAutoToss)
+			if not ok then
+				warn("[TossHub] AutoToss error: " .. tostring(err))
+				task.wait(1)
+			end
+		else
+			task.wait(0.3)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if flags.autoHatch then
+			local ok, err = pcall(stepAutoHatch)
+			if not ok then
+				warn("[TossHub] AutoHatch error: " .. tostring(err))
+			end
+			task.wait(CONFIG.HATCH_LOOP_WAIT)
+		else
+			task.wait(0.4)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if flags.autoUpgrade or flags.autoRebirth then
+			local ok, err = pcall(stepAutoUpgrade)
+			if not ok then
+				warn("[TossHub] AutoUpgrade error: " .. tostring(err))
+			end
+			task.wait(CONFIG.UPGRADE_LOOP_WAIT)
+		else
+			task.wait(0.5)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if flags.autoClaim then
+			local ok, err = pcall(stepAutoClaim)
+			if not ok then
+				warn("[TossHub] AutoClaim error: " .. tostring(err))
+			end
+			task.wait(CONFIG.CLAIM_LOOP_WAIT)
+		else
+			task.wait(0.5)
+		end
+	end
+end)
+
+task.spawn(function()
+	while running do
+		if flags.autoSell then
+			runSellPetsOnce()
+			task.wait(CONFIG.SELL_LOOP_WAIT)
+		else
+			task.wait(0.5)
+		end
+	end
+end)
+
+-- ============================================================
+-- หน้าต่าง UI (รองรับทั้งมือถือและคอมพิวเตอร์ ลากย้ายได้)
+-- ============================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "TossHub_UI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local guiParentOk = pcall(function()
+	gui.Parent = CoreGui
+end)
+if not guiParentOk or not gui.Parent then
+	gui.Parent = PlayerGui
+end
+
+local function addCorner(obj, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius or 8)
+	c.Parent = obj
+end
+
+local function makeDraggable(handle, target)
+	local dragging = false
+	local dragStart = nil
+	local startPos = nil
+
+	addConn(handle.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end))
+
+	addConn(UserInputService.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end))
+end
+
+-- ปุ่มลอยสำหรับเปิด/ซ่อนเมนู
+local toggleIcon = Instance.new("TextButton")
+toggleIcon.Name = "OpenBtn"
+toggleIcon.Size = UDim2.fromOffset(92, 34)
+toggleIcon.Position = UDim2.new(0, 14, 0.5, -17)
+toggleIcon.BackgroundColor3 = Color3.fromRGB(32, 36, 52)
+toggleIcon.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleIcon.Font = Enum.Font.GothamBold
+toggleIcon.TextSize = 13
+toggleIcon.Text = "TossHub"
+toggleIcon.Parent = gui
+addCorner(toggleIcon, 10)
+makeDraggable(toggleIcon, toggleIcon)
+
+-- กรอบเมนูหลัก
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(250, 340)
+main.Position = UDim2.new(0, 114, 0.5, -170)
+main.BackgroundColor3 = Color3.fromRGB(24, 27, 38)
+main.BorderSizePixel = 0
+main.Visible = true
+main.Parent = gui
+addCorner(main, 12)
+
+local header = Instance.new("Frame")
+header.Size = UDim2.new(1, 0, 0, 34)
+header.BackgroundColor3 = Color3.fromRGB(35, 40, 58)
+header.BorderSizePixel = 0
+header.Parent = main
+addCorner(header, 12)
+makeDraggable(header, main)
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 1, 0)
+title.Position = UDim2.fromOffset(12, 0)
+title.BackgroundTransparency = 1
+title.TextColor3 = Color3.fromRGB(255, 255, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 14
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "Toss an Egg Hub"
+title.Parent = header
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(26, 24)
+minBtn.Position = UDim2.new(1, -31, 0, 5)
+minBtn.BackgroundColor3 = Color3.fromRGB(58, 64, 86)
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 14
+minBtn.Text = "-"
+minBtn.Parent = header
+addCorner(minBtn, 6)
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -12, 1, -42)
+scroll.Position = UDim2.fromOffset(6, 38)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 5
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.Parent = main
+
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 6)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = scroll
+
+local pad = Instance.new("UIPadding")
+pad.PaddingTop = UDim.new(0, 4)
+pad.PaddingBottom = UDim.new(0, 8)
+pad.PaddingLeft = UDim.new(0, 2)
+pad.PaddingRight = UDim.new(0, 6)
+pad.Parent = scroll
+
+local order = 0
+local function nextOrder()
+	order = order + 1
+	return order
+end
+
+local function addSection(text)
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, 0, 0, 22)
+	lbl.BackgroundTransparency = 1
+	lbl.TextColor3 = Color3.fromRGB(165, 180, 215)
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 12
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.Text = text
+	lbl.LayoutOrder = nextOrder()
+	lbl.Parent = scroll
+end
+
+local function addToggle(labelText, flagKey, onChanged)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 30)
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 12
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.LayoutOrder = nextOrder()
+	btn.Parent = scroll
+	addCorner(btn, 8)
+
+	local function refresh()
+		local isOn = flags[flagKey] == true
+		btn.BackgroundColor3 = isOn and Color3.fromRGB(46, 156, 82) or Color3.fromRGB(46, 50, 68)
+		btn.Text = labelText .. " : " .. (isOn and "เปิด" or "ปิด")
+	end
+
+	refresh()
+	addConn(btn.Activated:Connect(function()
+		flags[flagKey] = not flags[flagKey]
+		refresh()
+		if onChanged then
+			onChanged(flags[flagKey])
+		end
+	end))
+	return btn
+end
+
+local function addAction(labelText, color, callback)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(1, 0, 0, 28)
+	btn.BackgroundColor3 = color or Color3.fromRGB(54, 86, 152)
+	btn.BorderSizePixel = 0
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 12
+	btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	btn.Text = labelText
+	btn.LayoutOrder = nextOrder()
+	btn.Parent = scroll
+	addCorner(btn, 8)
+
+	addConn(btn.Activated:Connect(function()
+		task.spawn(callback)
+	end))
+	return btn
+end
+
+-- สร้างรายการปุ่มทั้งหมด
+addSection("-- ระบบฟาร์ม --")
+addToggle("Auto โยนไข่", "autoToss")
+addToggle("Auto ฟักไข่ในแปลง", "autoHatch")
+addToggle("Auto อัปเกรด", "autoUpgrade")
+addToggle("Auto Rebirth", "autoRebirth")
+addToggle("Auto รับรางวัล Index/เควส", "autoClaim")
+addToggle("Auto ขายสัตว์เลี้ยง", "autoSell")
+addAction("ขายสัตว์เลี้ยงตอนนี้ (1 ครั้ง)", Color3.fromRGB(165, 115, 38), runSellPetsOnce)
+
+addSection("-- ระบบเสริม --")
+addToggle("กันหลุด AFK", "antiAfk")
+addToggle("วิ่งเร็ว (WalkSpeed " .. tostring(CONFIG.WALK_SPEED) .. ")", "fastRun", applyFastRun)
+addToggle("กระโดดไม่จำกัด", "infJump")
+addToggle("ทะลุกำแพง (Noclip)", "noclip", function(isOn)
+	if not isOn then
+		restoreNoclip()
+	end
+end)
+
+addSection("-- วาร์ปจุดสำคัญ --")
+addAction("วาร์ปกลับแปลงตัวเอง", nil, warpToMyPlot)
+addAction("วาร์ปไปซุ้ม Shop", nil, function() warpToKiosk("Shop") end)
+addAction("วาร์ปไปซุ้ม Upgrades", nil, function() warpToKiosk("Upgrades") end)
+addAction("วาร์ปไปซุ้ม Index", nil, function() warpToKiosk("Index") end)
+addAction("วาร์ปไปป้ายอัปเกรดแปลง", nil, warpToPenUpgrade)
+addAction("วาร์ปไปจุดอัปเกรดยกเวท", nil, warpToCurlUpgrade)
+addAction("วาร์ปไป RowShow", nil, warpToRowShow)
+addAction("วาร์ปไป EventBoard", nil, warpToEventBoard)
+
+-- ฟังก์ชันปิดสคริปและคืนค่าทั้งหมด
+local function cleanup()
+	if not running then
+		return
+	end
+	running = false
+	for k in pairs(flags) do
+		flags[k] = false
+	end
+	applyFastRun(false)
+	restoreNoclip()
+	for _, conn in ipairs(connections) do
+		pcall(function()
+			conn:Disconnect()
+		end)
+	end
+	table.clear(connections)
+	if gui and gui.Parent then
+		gui:Destroy()
+	end
+	_G.TossHubCleanup = nil
+	log("ปิดสคริปและคืนค่าเดิมเรียบร้อยแล้ว")
+end
+
+_G.TossHubCleanup = cleanup
+
+addSection("-- จัดการสคริป --")
+addAction("ปิดสคริปทั้งหมด (คืนค่าเดิม)", Color3.fromRGB(170, 52, 58), cleanup)
+
+addConn(toggleIcon.Activated:Connect(function()
+	main.Visible = not main.Visible
+end))
+
+addConn(minBtn.Activated:Connect(function()
+	main.Visible = false
+end))
+
+log("โหลด TossHub เรียบร้อยแล้ว (PlaceId: " .. tostring(game.PlaceId) .. ")")
