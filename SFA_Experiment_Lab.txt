@@ -1,0 +1,857 @@
+--[[
+====================================================================
+  Snipe For Animals - Experimental Lab (สคริปแยกทดลอง)
+  แมพ: Snipe For Animals (PlaceId: 134649509355224)
+  ใช้งานคู่กับ SFA Hub v4 ได้เลย (ไม่ทับ UI / ไม่ล้างสคริปหลัก)
+  รวมเฉพาะระบบที่มีข้อมูลจริงจากไฟล์สแกนและสคริปแมพเท่านั้น
+  (ไม่แตะกลุ่ม Dev* / Admin* เพื่อความปลอดภัยของไอดีและเซฟ)
+====================================================================
+]]
+
+-- ==================================================================
+-- [1] ค่าที่ปรับได้ (แก้ตัวเลขตรงนี้ได้เลย)
+-- ==================================================================
+local Config = {
+    -- แท็บ 1: อีเวนต์ Frost Weather
+    FrostFlyerInterval = 0.45,     -- ดีเลย์การยิง Frost Flyer (วินาที)
+    FrostClaimInterval = 3.0,      -- รอบเช็กรับรางวัล Frost Machine Track (วินาที)
+    FrostOnlyCanShoot = true,      -- true = เช็ก ScopeReach.canShoot ก่อนยิง Frost Flyer
+
+    -- แท็บ 2: รางวัล & ร้าน Christmas Pass
+    PassShopBuyInterval = 1.8,     -- ดีเลย์การซื้อของในร้านพาสแต่ละชิ้น (วินาที)
+    OfflineCheckInterval = 25,     -- รอบเช็กเงินออฟไลน์อัตโนมัติ (วินาที)
+    EventClaimInterval = 15,       -- รอบเช็กรางวัลป้าย Event Sign (วินาที)
+    SelectedShopIndex = 1,         -- ลำดับสินค้าที่เลือกซื้อในร้าน Christmas Pass
+
+    -- แท็บ 3: ตัววัดคูลดาวน์จริงของเซิร์ฟเวอร์ (ไม่ยิงแทนสคริปหลัก แค่วัดเวลาจริง)
+    LogMaxLines = 30,              -- จำนวนบรรทัดบันทึกล่าสุดในหน้าต่างทดลอง
+}
+
+-- ==================================================================
+-- [2] ล้างเฉพาะของเก่าของสคริปทดลองนี้ (ไม่กระทบ SFA Hub v4)
+-- ==================================================================
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env._SFA_ExpLab_Cleanup) == "function" then
+    pcall(env._SFA_ExpLab_Cleanup)
+end
+
+-- ==================================================================
+-- [3] Services, Shared Modules และ Remotes จริงในแมพ
+-- ==================================================================
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+
+local LocalPlayer = Players.LocalPlayer
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes", 10)
+local SharedFolder = ReplicatedStorage:WaitForChild("Shared", 10)
+local FrostRemotesFolder = ReplicatedStorage:FindFirstChild("FrostWeatherRemotes")
+
+local function getRemote(folder, name)
+    if not folder then return nil end
+    return folder:FindFirstChild(name)
+end
+
+local function safeRequire(inst)
+    if not inst then return nil end
+    local ok, mod = pcall(require, inst)
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+local function getFrostConfig()
+    if not SharedFolder then return nil end
+    local ev = SharedFolder:FindFirstChild("Events")
+    local fw = ev and ev:FindFirstChild("FrostWeather")
+    return safeRequire(fw and fw:FindFirstChild("Config"))
+end
+
+local Modules = {
+    ScopeReach = safeRequire(SharedFolder and SharedFolder:FindFirstChild("ScopeReach")),
+    ChristmasPass = safeRequire(SharedFolder and SharedFolder:FindFirstChild("ChristmasPass")),
+    Quests = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Quests")),
+    Clock = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Clock")),
+    GameConfig = safeRequire(SharedFolder and SharedFolder:FindFirstChild("Config")),
+    FrostConfig = getFrostConfig(),
+}
+
+local Remotes = {
+    ShotFx = getRemote(RemotesFolder, "ShotFx"),
+    ShotTarget = getRemote(RemotesFolder, "ShotTarget"),
+    FrostClaim = getRemote(FrostRemotesFolder, "Claim"),
+    OfflineEarnings = getRemote(RemotesFolder, "OfflineEarnings"),
+    EventClaim = getRemote(RemotesFolder, "EventClaim"),
+    ChristmasPass = getRemote(RemotesFolder, "ChristmasPass"),
+    FavoriteAnswer = getRemote(RemotesFolder, "FavoriteAnswer"),
+    HerdKill = getRemote(RemotesFolder, "HerdKill"),
+    HerdRefused = getRemote(RemotesFolder, "HerdRefused"),
+}
+
+-- ==================================================================
+-- [4] สถานะการทำงาน ตัวแปรวัดคูลดาวน์ และบันทึกรายการทดลอง
+-- ==================================================================
+local Alive = true
+local Connections = {}
+
+local State = {
+    AutoFrostFlyer = false,
+    AutoFrostClaim = false,
+    AutoOfflineClaim = false,
+    AutoEventClaim = false,
+    AutoPassShopBuy = false,
+}
+
+local Rt = {
+    LastFlyerShot = 0,
+    LastFrostClaim = 0,
+    LastOfflineAsk = 0,
+    LastEventClaim = 0,
+    LastShopBuy = 0,
+    FlyerShotCount = 0,
+    FrostClaimCount = 0,
+    ShopBuyCount = 0,
+    OfflineClaimCount = 0,
+    OfflinePendingAmount = nil,
+    StatusText = "พร้อมทดลอง",
+}
+
+-- ตัววัดคูลดาวน์จริงจาก Event ของเซิร์ฟเวอร์ (HerdKill / HerdRefused)
+local Probe = {
+    LastKillAt = 0,
+    LastKillAnimal = "-",
+    LastKillScale = 0,
+    LastWaitGap = nil,     -- เวลาห่างสุดที่ยังโดน Wait หลังจับได้
+    LastCatchGap = nil,    -- เวลาจริงระหว่างจับตัวก่อนหน้า -> จับตัวถัดไป
+    MinCatchGap = nil,     -- เวลาจับติดกันที่ไวสุดที่วัดได้
+    WaitCountSinceKill = 0,
+    Samples = 0,
+}
+
+local Logs = {}
+local LogDirty = true
+
+local function trackConn(conn)
+    if conn then table.insert(Connections, conn) end
+    return conn
+end
+
+local function addLog(msg)
+    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
+    table.insert(Logs, 1, line)
+    while #Logs > Config.LogMaxLines do
+        table.remove(Logs)
+    end
+    LogDirty = true
+    Rt.StatusText = tostring(msg)
+    print("[SFA Lab] " .. tostring(msg))
+end
+
+local function formatNumber(n)
+    n = tonumber(n) or 0
+    local neg = n < 0
+    n = math.abs(n)
+    local units = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+    local i = 1
+    while n >= 1000 and i < #units do
+        n = n / 1000
+        i = i + 1
+    end
+    local text = (i == 1) and tostring(math.floor(n + 0.5)) or string.format("%.2f%s", n, units[i])
+    return neg and ("-" .. text) or text
+end
+
+-- ==================================================================
+-- [5] เตรียมรายการสินค้าในร้าน Christmas Pass จากข้อมูลจริงในแมพ
+-- ==================================================================
+local ShopItems = {}
+local function loadShopItems()
+    table.clear(ShopItems)
+    if Modules.ChristmasPass and type(Modules.ChristmasPass.Shop) == "table" then
+        for _, item in ipairs(Modules.ChristmasPass.Shop) do
+            if type(item) == "table" and item.Id ~= nil then
+                table.insert(ShopItems, {
+                    id = item.Id,
+                    name = tostring(item.Name or item.Id),
+                    price = tonumber(item.Price) or 0,
+                    daily = tonumber(item.Daily),
+                    featured = item.Featured == true,
+                })
+            end
+        end
+    end
+    if Config.SelectedShopIndex > #ShopItems then
+        Config.SelectedShopIndex = 1
+    end
+end
+loadShopItems()
+
+local function readPassJson()
+    local raw = LocalPlayer:GetAttribute("ChristmasPass")
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local ok, data = pcall(HttpService.JSONDecode, HttpService, raw)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+local function getCurrentPassDay()
+    if Modules.Quests and type(Modules.Quests.day) == "function" then
+        local nowTs = (Modules.Clock and type(Modules.Clock.now) == "function" and select(2, pcall(Modules.Clock.now))) or os.time()
+        local ok, d = pcall(Modules.Quests.day, nowTs)
+        if ok and d ~= nil then return d end
+    end
+    local data = readPassJson()
+    return data and data.Day or nil
+end
+
+-- ==================================================================
+-- [6] ฟัง Event จริงจากเซิร์ฟเวอร์ (วัดคูลดาวน์ + รับเงินออฟไลน์)
+-- ==================================================================
+if Remotes.HerdKill then
+    trackConn(Remotes.HerdKill.OnClientEvent:Connect(function(_, userId, animal, scale)
+        if not Alive or userId ~= LocalPlayer.UserId then return end
+        local now = os.clock()
+        local sc = tonumber(scale) or 1
+        if Probe.LastKillAt > 0 then
+            local gap = now - Probe.LastKillAt
+            if gap > 0.2 and gap < 60 then
+                Probe.LastCatchGap = gap
+                Probe.Samples = Probe.Samples + 1
+                if not Probe.MinCatchGap or gap < Probe.MinCatchGap then
+                    Probe.MinCatchGap = gap
+                end
+                addLog(string.format("จับติด! ห่างรอบก่อน %.2fวิ (x%g %s | Wait=%d)", gap, sc, tostring(animal), Probe.WaitCountSinceKill))
+            end
+        end
+        Probe.LastKillAt = now
+        Probe.LastKillAnimal = tostring(animal or "-")
+        Probe.LastKillScale = sc
+        Probe.WaitCountSinceKill = 0
+    end))
+end
+
+if Remotes.HerdRefused then
+    trackConn(Remotes.HerdRefused.OnClientEvent:Connect(function(_, reason)
+        if not Alive then return end
+        if reason == "Wait" and Probe.LastKillAt > 0 then
+            local elapsed = os.clock() - Probe.LastKillAt
+            if elapsed >= 0 and elapsed < 30 then
+                Probe.LastWaitGap = elapsed
+                Probe.WaitCountSinceKill = Probe.WaitCountSinceKill + 1
+            end
+        end
+    end))
+end
+
+if Remotes.OfflineEarnings then
+    trackConn(Remotes.OfflineEarnings.OnClientEvent:Connect(function(a, b)
+        if not Alive then return end
+        if a == "claimed" then
+            Rt.OfflinePendingAmount = nil
+            Rt.OfflineClaimCount = Rt.OfflineClaimCount + 1
+            addLog("รับเงินออฟไลน์สำเร็จแล้ว!")
+        elseif type(a) == "number" and type(b) == "number" then
+            Rt.OfflinePendingAmount = a
+            addLog(string.format("พบเงินออฟไลน์: $%s (ห่างไป %d วิ)", formatNumber(a), math.floor(b)))
+            if State.AutoOfflineClaim then
+                task.delay(0.4, function()
+                    if Alive and State.AutoOfflineClaim and Remotes.OfflineEarnings then
+                        pcall(function() Remotes.OfflineEarnings:FireServer("claim") end)
+                        addLog("ส่งคำสั่งรับเงินออฟไลน์อัตโนมัติ")
+                    end
+                end)
+            end
+        end
+    end))
+end
+
+-- ==================================================================
+-- [7] ฟังก์ชันทำงานจริงของแต่ละโมดูลทดลอง
+-- ==================================================================
+local function stepFrostFlyers(now)
+    if not State.AutoFrostFlyer then return end
+    if not Remotes.ShotTarget then return end
+    local gap = math.max(0.2, tonumber(Config.FrostFlyerInterval) or 0.45)
+    if now - Rt.LastFlyerShot < gap then return end
+
+    local targets = CollectionService:GetTagged("ShotTarget")
+    if #targets == 0 then return end
+
+    for _, part in ipairs(targets) do
+        if part:IsA("BasePart") and part:IsDescendantOf(workspace) then
+            local pos = part.Position
+            local canShoot = true
+            if Config.FrostOnlyCanShoot and Modules.ScopeReach and type(Modules.ScopeReach.canShoot) == "function" then
+                local okC, res = pcall(Modules.ScopeReach.canShoot, LocalPlayer, pos.Z)
+                if okC then canShoot = (res == true) end
+            end
+            if canShoot then
+                Rt.LastFlyerShot = now
+                Rt.FlyerShotCount = Rt.FlyerShotCount + 1
+                if Remotes.ShotFx then
+                    pcall(function() Remotes.ShotFx:FireServer(pos) end)
+                end
+                pcall(function() Remotes.ShotTarget:FireServer(part, pos) end)
+                addLog(string.format("ยิง Frost Flyer #%d (Z=%d)", Rt.FlyerShotCount, math.floor(pos.Z)))
+                return
+            end
+        end
+    end
+end
+
+local function stepFrostClaim(now)
+    if not State.AutoFrostClaim then return end
+    if not FrostRemotesFolder then
+        FrostRemotesFolder = ReplicatedStorage:FindFirstChild("FrostWeatherRemotes")
+        Remotes.FrostClaim = getRemote(FrostRemotesFolder, "Claim")
+    end
+    if not Remotes.FrostClaim or not Modules.FrostConfig then return end
+    if now - Rt.LastFrostClaim < (tonumber(Config.FrostClaimInterval) or 3) then return end
+
+    local track = Modules.FrostConfig.Track
+    local steps = track and track.Steps
+    if type(steps) ~= "table" then return end
+
+    local claimed = tonumber(LocalPlayer:GetAttribute("FrostClaimed")) or 0
+    local tries = tonumber(LocalPlayer:GetAttribute("FrostTries")) or 0
+    local nextStepIdx = claimed + 1
+    local stepData = steps[nextStepIdx]
+    if stepData and type(stepData.Tries) == "number" and tries >= stepData.Tries then
+        Rt.LastFrostClaim = now
+        local ok, res = pcall(function()
+            return Remotes.FrostClaim:InvokeServer(nextStepIdx)
+        end)
+        if ok and type(res) == "table" and res.Ok then
+            Rt.FrostClaimCount = Rt.FrostClaimCount + 1
+            addLog("รับรางวัล Frost Track ขั้น #" .. tostring(nextStepIdx) .. ": " .. tostring(res.Text or "OK"))
+        else
+            local errTxt = (type(res) == "table" and res.Text) or tostring(res)
+            addLog("Frost Claim #" .. tostring(nextStepIdx) .. " -> " .. tostring(errTxt))
+        end
+    end
+end
+
+local function stepEventClaim(now)
+    if not State.AutoEventClaim or not Remotes.EventClaim then return end
+    if now - Rt.LastEventClaim < (tonumber(Config.EventClaimInterval) or 15) then return end
+    Rt.LastEventClaim = now
+
+    local evId = nil
+    if Modules.GameConfig and type(Modules.GameConfig.eventId) == "function" then
+        local ok, id = pcall(Modules.GameConfig.eventId)
+        if ok then evId = id end
+    end
+    local claimedId = LocalPlayer:GetAttribute("EventClaimed")
+    if evId and tostring(claimedId) == tostring(evId) then return end
+
+    local ok, res = pcall(function()
+        return Remotes.EventClaim:InvokeServer()
+    end)
+    addLog("EventClaim -> ok=" .. tostring(ok) .. " | ผล=" .. tostring(res))
+end
+
+local function stepOfflineCheck(now)
+    if not State.AutoOfflineClaim or not Remotes.OfflineEarnings then return end
+    if now - Rt.LastOfflineAsk < (tonumber(Config.OfflineCheckInterval) or 25) then return end
+    Rt.LastOfflineAsk = now
+    pcall(function() Remotes.OfflineEarnings:FireServer("ask") end)
+end
+
+local function stepPassShopBuy(now)
+    if not State.AutoPassShopBuy or not Remotes.ChristmasPass then return end
+    if now - Rt.LastShopBuy < (tonumber(Config.PassShopBuyInterval) or 1.8) then return end
+    if #ShopItems == 0 then loadShopItems() end
+    local item = ShopItems[Config.SelectedShopIndex]
+    if not item then return end
+
+    local candy = tonumber(LocalPlayer:GetAttribute("CandyCanes")) or 0
+    if candy < item.price then return end
+
+    -- เช็กโควตารายวันจากข้อมูล ChristmasPass JSON จริง
+    if item.daily then
+        local data = readPassJson()
+        local bought = data and data.Bought
+        local curDay = getCurrentPassDay()
+        if type(bought) == "table" and (curDay == nil or bought.Day == curDay) then
+            if (tonumber(bought[item.id]) or 0) >= item.daily then
+                return
+            end
+        end
+    end
+
+    Rt.LastShopBuy = now
+    Rt.ShopBuyCount = Rt.ShopBuyCount + 1
+    pcall(function() Remotes.ChristmasPass:FireServer("Buy", item.id) end)
+    addLog(string.format("ซื้อร้านพาส: %s (-%s แคนดี้)", item.name, formatNumber(item.price)))
+end
+
+-- ลูปหลักของสคริปทดลอง
+task.spawn(function()
+    while Alive do
+        local now = os.clock()
+        pcall(stepFrostFlyers, now)
+        pcall(stepFrostClaim, now)
+        pcall(stepEventClaim, now)
+        pcall(stepOfflineCheck, now)
+        pcall(stepPassShopBuy, now)
+        task.wait(0.2)
+    end
+end)
+
+-- ==================================================================
+-- [8] หน้าต่าง UI แยกของสคริปทดลอง (ไม่ชนกับ SFA Hub v4)
+-- ==================================================================
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "SFA_Experiment_Lab"
+Gui.ResetOnSpawn = false
+Gui.DisplayOrder = 105
+Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+if not pcall(function() Gui.Parent = CoreGui end) then
+    Gui.Parent = LocalPlayer:WaitForChild("PlayerGui", 10)
+end
+
+local function makeDraggable(handle, target)
+    local dragging, dragStart, startPos = false, nil, nil
+    trackConn(handle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging, dragStart, startPos = true, inp.Position, target.Position
+        end
+    end))
+    local function onMove(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local delta = inp.Position - dragStart
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end
+    trackConn(UserInputService.InputChanged:Connect(onMove))
+    trackConn(UserInputService.TouchMoved:Connect(onMove))
+    trackConn(UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+end
+
+local function cleanupLab()
+    Alive = false
+    for k in pairs(State) do State[k] = false end
+    for _, c in ipairs(Connections) do pcall(function() c:Disconnect() end) end
+    table.clear(Connections)
+    if Gui then pcall(function() Gui:Destroy() end) end
+    env._SFA_ExpLab_Cleanup = nil
+end
+env._SFA_ExpLab_Cleanup = cleanupLab
+
+local function buildLabUI()
+    local OpenBtn = Instance.new("TextButton")
+    OpenBtn.Name = "ToggleLab"
+    OpenBtn.Size = UDim2.fromOffset(92, 34)
+    OpenBtn.Position = UDim2.new(0, 12, 0.5, 65)
+    OpenBtn.BackgroundColor3 = Color3.fromRGB(132, 68, 185)
+    OpenBtn.TextColor3 = Color3.new(1, 1, 1)
+    OpenBtn.Font = Enum.Font.GothamBold
+    OpenBtn.TextSize = 13
+    OpenBtn.Text = "ทดลอง Lab"
+    OpenBtn.Parent = Gui
+    Instance.new("UICorner", OpenBtn).CornerRadius = UDim.new(0, 8)
+    local obStroke = Instance.new("UIStroke", OpenBtn)
+    obStroke.Color = Color3.new(1, 1, 1)
+    obStroke.Thickness = 1.5
+
+    local Main = Instance.new("Frame")
+    Main.Name = "LabMain"
+    Main.Size = UDim2.fromOffset(340, 410)
+    Main.Position = UDim2.new(0.5, -170, 0.5, -205)
+    Main.BackgroundColor3 = Color3.fromRGB(20, 21, 30)
+    Main.BorderSizePixel = 0
+    Main.Parent = Gui
+    Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 12)
+    local mStroke = Instance.new("UIStroke", Main)
+    mStroke.Color = Color3.fromRGB(145, 85, 210)
+    mStroke.Thickness = 2
+
+    local Header = Instance.new("Frame")
+    Header.Size = UDim2.new(1, 0, 0, 36)
+    Header.BackgroundColor3 = Color3.fromRGB(30, 28, 46)
+    Header.BorderSizePixel = 0
+    Header.Parent = Main
+    Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 12)
+
+    local Title = Instance.new("TextLabel")
+    Title.Size = UDim2.new(1, -86, 1, 0)
+    Title.Position = UDim2.fromOffset(12, 0)
+    Title.BackgroundTransparency = 1
+    Title.TextXAlignment = Enum.TextXAlignment.Left
+    Title.Font = Enum.Font.GothamBold
+    Title.TextSize = 13.5
+    Title.TextColor3 = Color3.new(1, 1, 1)
+    Title.Text = "SFA Lab (อีเวนต์ & ทดลอง)"
+    Title.Parent = Header
+
+    local function mkHeadBtn(txt, xOff, col)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(30, 24)
+        b.Position = UDim2.new(1, xOff, 0.5, -12)
+        b.BackgroundColor3 = col
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 14
+        b.Text = txt
+        b.Parent = Header
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        return b
+    end
+
+    local MinBtn = mkHeadBtn("-", -68, Color3.fromRGB(64, 66, 86))
+    local KillBtn = mkHeadBtn("X", -34, Color3.fromRGB(190, 45, 50))
+
+    makeDraggable(Header, Main)
+    makeDraggable(OpenBtn, OpenBtn)
+    trackConn(OpenBtn.Activated:Connect(function() Main.Visible = not Main.Visible end))
+    trackConn(MinBtn.Activated:Connect(function() Main.Visible = false end))
+    trackConn(KillBtn.Activated:Connect(cleanupLab))
+
+    -- แถบแท็บ 3 แท็บ
+    local TabBar = Instance.new("Frame")
+    TabBar.Size = UDim2.new(1, -16, 0, 30)
+    TabBar.Position = UDim2.fromOffset(8, 42)
+    TabBar.BackgroundTransparency = 1
+    TabBar.Parent = Main
+    local tbLay = Instance.new("UIListLayout", TabBar)
+    tbLay.FillDirection = Enum.FillDirection.Horizontal
+    tbLay.Padding = UDim.new(0, 6)
+
+    local Pages, TabBtns = {}, {}
+    local ActiveTab = "event"
+
+    local function createPage(key, label)
+        local sc = Instance.new("ScrollingFrame")
+        sc.Name = "LabPage_" .. key
+        sc.Size = UDim2.new(1, -16, 1, -110)
+        sc.Position = UDim2.fromOffset(8, 78)
+        sc.BackgroundTransparency = 1
+        sc.BorderSizePixel = 0
+        sc.ScrollBarThickness = 5
+        sc.CanvasSize = UDim2.new(0, 0, 0, 0)
+        sc.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        sc.Visible = false
+        sc.Parent = Main
+        local lay = Instance.new("UIListLayout", sc)
+        lay.Padding = UDim.new(0, 6)
+        lay.SortOrder = Enum.SortOrder.LayoutOrder
+        local pad = Instance.new("UIPadding", sc)
+        pad.PaddingBottom = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 6)
+        Pages[key] = sc
+
+        local tb = Instance.new("TextButton")
+        tb.Size = UDim2.new(0.333, -4, 1, 0)
+        tb.BackgroundColor3 = Color3.fromRGB(36, 38, 52)
+        tb.TextColor3 = Color3.fromRGB(205, 210, 224)
+        tb.Font = Enum.Font.GothamBold
+        tb.TextSize = 12.5
+        tb.Text = label
+        tb.Parent = TabBar
+        Instance.new("UICorner", tb).CornerRadius = UDim.new(0, 7)
+        TabBtns[key] = tb
+        return sc, tb
+    end
+
+    local PageEvent, BtnEvent = createPage("event", "อีเวนต์")
+    local PageReward, BtnReward = createPage("reward", "รางวัล/ร้าน")
+    local PageTest, BtnTest = createPage("test", "วัดผล/เทส")
+
+    local function showTab(key)
+        ActiveTab = key
+        for k, pg in pairs(Pages) do
+            pg.Visible = (k == key)
+            local tb = TabBtns[k]
+            if tb then
+                tb.BackgroundColor3 = (k == key) and Color3.fromRGB(132, 68, 185) or Color3.fromRGB(36, 38, 52)
+                tb.TextColor3 = (k == key) and Color3.new(1, 1, 1) or Color3.fromRGB(205, 210, 224)
+            end
+        end
+    end
+
+    trackConn(BtnEvent.Activated:Connect(function() showTab("event") end))
+    trackConn(BtnReward.Activated:Connect(function() showTab("reward") end))
+    trackConn(BtnTest.Activated:Connect(function() showTab("test") end))
+    showTab("event")
+
+    local StatusLbl = Instance.new("TextLabel")
+    StatusLbl.Size = UDim2.new(1, -16, 0, 24)
+    StatusLbl.Position = UDim2.new(0, 8, 1, -28)
+    StatusLbl.BackgroundColor3 = Color3.fromRGB(14, 15, 22)
+    StatusLbl.TextColor3 = Color3.fromRGB(210, 180, 255)
+    StatusLbl.Font = Enum.Font.Gotham
+    StatusLbl.TextSize = 11
+    StatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    StatusLbl.Text = "พร้อมทดลอง"
+    StatusLbl.Parent = Main
+    Instance.new("UICorner", StatusLbl).CornerRadius = UDim.new(0, 6)
+
+    -- ตัวช่วยสร้างเมนู
+    local function addSection(parent, text)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, 20)
+        lbl.BackgroundTransparency = 1
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 12
+        lbl.TextColor3 = Color3.fromRGB(185, 145, 255)
+        lbl.Text = "▸ " .. text
+        lbl.Parent = parent
+    end
+
+    local function addInfoBox(parent, height)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, 0, 0, height or 56)
+        lbl.BackgroundColor3 = Color3.fromRGB(26, 28, 40)
+        lbl.TextColor3 = Color3.fromRGB(220, 232, 248)
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextYAlignment = Enum.TextYAlignment.Top
+        lbl.TextWrapped = true
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 11
+        lbl.Text = "-"
+        lbl.Parent = parent
+        Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 8)
+        local p = Instance.new("UIPadding", lbl)
+        p.PaddingTop = UDim.new(0, 6)
+        p.PaddingBottom = UDim.new(0, 6)
+        p.PaddingLeft = UDim.new(0, 8)
+        p.PaddingRight = UDim.new(0, 8)
+        return lbl
+    end
+
+    local function addToggle(parent, labelText, initial, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 34)
+        btn.BackgroundColor3 = Color3.fromRGB(32, 34, 48)
+        btn.Text = ""
+        btn.AutoButtonColor = false
+        btn.Parent = parent
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+        local txt = Instance.new("TextLabel")
+        txt.Size = UDim2.new(1, -72, 1, 0)
+        txt.Position = UDim2.fromOffset(10, 0)
+        txt.BackgroundTransparency = 1
+        txt.TextXAlignment = Enum.TextXAlignment.Left
+        txt.Font = Enum.Font.GothamSemibold
+        txt.TextSize = 12
+        txt.TextColor3 = Color3.fromRGB(235, 238, 245)
+        txt.Text = labelText
+        txt.Parent = btn
+
+        local pill = Instance.new("TextLabel")
+        pill.Size = UDim2.fromOffset(54, 22)
+        pill.Position = UDim2.new(1, -62, 0.5, -11)
+        pill.Font = Enum.Font.GothamBold
+        pill.TextSize = 11
+        pill.TextColor3 = Color3.new(1, 1, 1)
+        pill.Parent = btn
+        Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 6)
+
+        local value = initial == true
+        local function setVal(v)
+            value = v == true
+            pill.Text = value and "เปิด" or "ปิด"
+            pill.BackgroundColor3 = value and Color3.fromRGB(40, 170, 75) or Color3.fromRGB(95, 45, 50)
+        end
+        setVal(value)
+
+        trackConn(btn.Activated:Connect(function()
+            setVal(not value)
+            if callback then callback(value) end
+        end))
+        return setVal
+    end
+
+    local function addButton(parent, labelText, color, callback)
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, 32)
+        btn.BackgroundColor3 = color or Color3.fromRGB(68, 92, 168)
+        btn.TextColor3 = Color3.new(1, 1, 1)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 12
+        btn.Text = labelText
+        btn.Parent = parent
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+        trackConn(btn.Activated:Connect(function()
+            if callback then callback() end
+        end))
+        return btn
+    end
+
+    -- ================= แท็บ 1: อีเวนต์ =================
+    addSection(PageEvent, "อีเวนต์ Frost Weather (เครื่องหิมะ)")
+    local FrostInfoLbl = addInfoBox(PageEvent, 54)
+
+    addToggle(PageEvent, "Auto ยิง Frost Flyer (เก็บ Shards)", State.AutoFrostFlyer, function(on)
+        State.AutoFrostFlyer = on
+        addLog(on and "เปิด Auto ยิง Frost Flyer" or "ปิด Auto ยิง Frost Flyer")
+    end)
+    addToggle(PageEvent, "เช็กระยะสโคปก่อนยิง Frost Flyer", Config.FrostOnlyCanShoot, function(on)
+        Config.FrostOnlyCanShoot = on
+    end)
+    addToggle(PageEvent, "Auto รับรางวัล Frost Track (Claim)", State.AutoFrostClaim, function(on)
+        State.AutoFrostClaim = on
+        addLog(on and "เปิด Auto รับรางวัล Frost Track" or "ปิด Auto รับรางวัล Frost Track")
+    end)
+
+    addSection(PageEvent, "สถานะอีเวนต์อื่น (SleighRun / GunGame)")
+    local LiveEventLbl = addInfoBox(PageEvent, 64)
+    addButton(PageEvent, "สแกนวัตถุอีเวนต์ตอนนี้ (ออก Console)", Color3.fromRGB(58, 92, 145), function()
+        local flyers = CollectionService:GetTagged("ShotTarget")
+        local sleighPhase = LocalPlayer:GetAttribute("SleighRunPhase")
+        local frostPlan = ReplicatedStorage:GetAttribute("FrostWeatherPlan")
+        print("=== [SFA Lab] LIVE EVENT SCAN ===")
+        print("ShotTarget tagged count:", #flyers)
+        print("FrostWeatherPlan:", tostring(frostPlan))
+        print("SleighRunPhase:", tostring(sleighPhase))
+        for _, child in ipairs(workspace:GetChildren()) do
+            local low = string.lower(child.Name)
+            if string.find(low, "frost") or string.find(low, "sleigh") or string.find(low, "gun") or string.find(low, "arena") or string.find(low, "boss") then
+                print("  Workspace:", child.Name, "(" .. child.ClassName .. ")", "children=" .. tostring(#child:GetChildren()))
+            end
+        end
+        print("=== END LIVE EVENT SCAN ===")
+        addLog("สแกนอีเวนต์ออก Console แล้ว (ShotTarget=" .. tostring(#flyers) .. ")")
+    end)
+
+    -- ================= แท็บ 2: รางวัล & ร้านพาส =================
+    addSection(PageReward, "รางวัลออฟไลน์ & ป้าย Event Sign")
+    addToggle(PageReward, "Auto เช็กและรับเงินออฟไลน์ (ปกติ)", State.AutoOfflineClaim, function(on)
+        State.AutoOfflineClaim = on
+        if on then Rt.LastOfflineAsk = 0 end
+        addLog(on and "เปิด Auto รับเงินออฟไลน์" or "ปิด Auto รับเงินออฟไลน์")
+    end)
+    addButton(PageReward, "กดรับเงินออฟไลน์ทันที (claim)", Color3.fromRGB(45, 130, 88), function()
+        if Remotes.OfflineEarnings then
+            pcall(function() Remotes.OfflineEarnings:FireServer("ask") end)
+            task.delay(0.4, function()
+                if Alive and Remotes.OfflineEarnings then
+                    pcall(function() Remotes.OfflineEarnings:FireServer("claim") end)
+                end
+            end)
+            addLog("ส่งคำสั่งถามและรับเงินออฟไลน์แล้ว")
+        else
+            addLog("ไม่พบ Remote OfflineEarnings")
+        end
+    end)
+
+    addToggle(PageReward, "Auto รับรางวัลป้าย Event Sign", State.AutoEventClaim, function(on)
+        State.AutoEventClaim = on
+        if on then Rt.LastEventClaim = 0 end
+    end)
+
+    addSection(PageReward, "ร้านค้า Christmas Pass (ซื้อด้วยแคนดี้)")
+    local ShopPickBtn = nil
+    local function refreshShopPickBtn()
+        if not ShopPickBtn then return end
+        if #ShopItems == 0 then loadShopItems() end
+        local it = ShopItems[Config.SelectedShopIndex]
+        if it then
+            local limTxt = it.daily and (" | จำกัด " .. tostring(it.daily) .. "/วัน") or ""
+            ShopPickBtn.Text = string.format("สินค้า: %s (%s แคนดี้%s) [แตะเปลี่ยน]", it.name, formatNumber(it.price), limTxt)
+        else
+            ShopPickBtn.Text = "ไม่พบรายการสินค้าในร้านพาส"
+        end
+    end
+    ShopPickBtn = addButton(PageReward, "", Color3.fromRGB(145, 84, 38), function()
+        if #ShopItems == 0 then loadShopItems() end
+        if #ShopItems > 0 then
+            Config.SelectedShopIndex = (Config.SelectedShopIndex % #ShopItems) + 1
+            refreshShopPickBtn()
+        end
+    end)
+    refreshShopPickBtn()
+
+    addToggle(PageReward, "Auto ซื้อสินค้าที่เลือกในร้านพาส", State.AutoPassShopBuy, function(on)
+        State.AutoPassShopBuy = on
+        addLog(on and "เปิด Auto ซื้อของร้านพาส" or "ปิด Auto ซื้อของร้านพาส")
+    end)
+
+    -- ================= แท็บ 3: วัดคูลดาวน์ & เทสเซิร์ฟเวอร์ =================
+    addSection(PageTest, "วัดคูลดาวน์จริงของเซิร์ฟเวอร์ (ใช้งานคู่กับ v4)")
+    local ProbeLbl = addInfoBox(PageTest, 74)
+    addButton(PageTest, "รีเซ็ตค่าตัววัดคูลดาวน์", Color3.fromRGB(68, 74, 96), function()
+        Probe.LastKillAt = 0
+        Probe.LastWaitGap = nil
+        Probe.LastCatchGap = nil
+        Probe.MinCatchGap = nil
+        Probe.WaitCountSinceKill = 0
+        Probe.Samples = 0
+        addLog("รีเซ็ตตัววัดคูลดาวน์แล้ว")
+    end)
+
+    addSection(PageTest, "เทสการตอบกลับเซิร์ฟเวอร์ (กดทีละครั้ง)")
+    addButton(PageTest, "เทส EventClaim (1 ครั้ง)", nil, function()
+        if not Remotes.EventClaim then addLog("ไม่พบ EventClaim"); return end
+        local ok, r1, r2 = pcall(function() return Remotes.EventClaim:InvokeServer() end)
+        addLog(string.format("EventClaim -> ok=%s | %s | %s", tostring(ok), tostring(r1), tostring(r2)))
+    end)
+    addButton(PageTest, "เทส FavoriteAnswer(true) (1 ครั้ง)", nil, function()
+        if not Remotes.FavoriteAnswer then addLog("ไม่พบ FavoriteAnswer"); return end
+        local ok, err = pcall(function() Remotes.FavoriteAnswer:FireServer(true) end)
+        addLog("FavoriteAnswer(true) -> ok=" .. tostring(ok) .. (err and (" | " .. tostring(err)) or ""))
+    end)
+
+    addSection(PageTest, "บันทึกผลทดลองล่าสุด")
+    local LogBox = addInfoBox(PageTest, 118)
+    LogBox.Font = Enum.Font.Code
+    LogBox.TextSize = 10
+    LogBox.TextColor3 = Color3.fromRGB(165, 250, 185)
+
+    -- อัปเดตข้อมูลบนหน้าจอทดลอง
+    task.spawn(function()
+        while Alive do
+            if Main.Visible then
+                StatusLbl.Text = Rt.StatusText
+                if ActiveTab == "event" then
+                    local shards = tonumber(LocalPlayer:GetAttribute("FrostShards")) or 0
+                    local tries = tonumber(LocalPlayer:GetAttribute("FrostTries")) or 0
+                    local claimed = tonumber(LocalPlayer:GetAttribute("FrostClaimed")) or 0
+                    local flyers = #CollectionService:GetTagged("ShotTarget")
+                    FrostInfoLbl.Text = string.format(
+                        "FrostShards: %s | สุ่มแล้ว: %d | รับ Track: %d\nFrost Flyer บนฟ้าตอนนี้: %d | ยิงไป: %d | รับรางวัล: %d",
+                        formatNumber(shards), tries, claimed, flyers, Rt.FlyerShotCount, Rt.FrostClaimCount
+                    )
+
+                    local sPhase = LocalPlayer:GetAttribute("SleighRunPhase")
+                    local fPlan = ReplicatedStorage:GetAttribute("FrostWeatherPlan")
+                    LiveEventLbl.Text = string.format(
+                        "SleighRunPhase: %s | FrostWeatherPlan: %s\n(หากต้องการ Auto SleighRun/GunGame ให้กดปุ่มสแกนด้านล่างตอนเข้าอีเวนต์จริง)",
+                        tostring(sPhase or "ไม่ได้อยู่ในด่าน"),
+                        fPlan and "กำลังเปิด" or "ปกติ"
+                    )
+                elseif ActiveTab == "test" then
+                    local lastW = Probe.LastWaitGap and string.format("%.2f วิ", Probe.LastWaitGap) or "-"
+                    local lastC = Probe.LastCatchGap and string.format("%.2f วิ", Probe.LastCatchGap) or "-"
+                    local minC = Probe.MinCatchGap and string.format("%.2f วิ", Probe.MinCatchGap) or "-"
+                    ProbeLbl.Text = string.format(
+                        "จับล่าสุด: %s (x%g) | เก็บตัวอย่าง: %d รอบ\nช่วงที่ยังโดน Wait ล่าสุด: %s\nห่างรอบจับล่าสุด: %s | ไวสุดที่วัดได้: %s",
+                        Probe.LastKillAnimal, Probe.LastKillScale, Probe.Samples, lastW, lastC, minC
+                    )
+                    if LogDirty then
+                        LogDirty = false
+                        local view = {}
+                        for i = 1, math.min(7, #Logs) do
+                            table.insert(view, Logs[i])
+                        end
+                        LogBox.Text = #view > 0 and table.concat(view, "\n") or "ยังไม่มีบันทึก"
+                    end
+                end
+                task.wait(0.5)
+            else
+                task.wait(0.35)
+            end
+        end
+    end)
+end
+
+buildLabUI()
+print("[SFA Lab] โหลดสคริปแยกทดลองเสร็จแล้ว | สินค้าร้านพาส =", #ShopItems)
