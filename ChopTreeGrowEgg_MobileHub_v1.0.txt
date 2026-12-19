@@ -1,0 +1,1350 @@
+-- ============================================================================
+-- Chop a Tree and Grow an Egg — Mobile UI Hub (v1.0 Single File)
+-- เหมาะสำหรับอัปขึ้น GitHub แล้วรันผ่าน loadstring(game:HttpGet("..."))()
+-- เขียนจากข้อมูลสแกนจริงของแมพ (PlaceId: 86473586185495) — ไม่เดา Remote
+-- ============================================================================
+
+-- ============================================================================
+-- [1] ค่าที่ปรับแต่งได้ (แก้ค่าเริ่มต้นตรงนี้ก่อนอัปโหลดได้)
+-- ============================================================================
+local CONFIG = {
+    -- แท็บ 1: ฟาร์มต้นไม้ ผลไม้ และป้อนไข่
+    AUTO_CHOP          = false, -- ออโต้ตัดต้นไม้ (วาร์ปไปตัดทีละต้น)
+    TARGET_ZONE        = 1,     -- โซนต้นไม้ที่ต้องการ (0 = ทุกโซนที่โหลดอยู่, 1-13 = โซนเฉพาะ)
+    ONLY_MUTATED_TREE  = false, -- ตัดเฉพาะต้นกลายพันธุ์หรือต้นยักษ์ (Giant > 0 / Mutation ~= Normal)
+    AUTO_PICKUP_FRUIT  = false, -- ออโต้เก็บผลไม้ตกพื้น (GroundFruits) แล้ววาร์ปกลับคอกเพื่อล็อกเข้าตัว
+    ONLY_MUTATED_FRUIT = false, -- เก็บเฉพาะผลไม้กลายพันธุ์หรือผลไม้ยักษ์
+    AUTO_FEED_EGG      = false, -- ออโต้ป้อนผลไม้ในกระเป๋าให้ไข่ในตู้อบ
+    FEED_INCUBATOR     = 1,     -- เลือกตู้อบที่จะป้อน (1-4)
+
+    -- แท็บ 2: คอกสัตว์ และอัปเกรด
+    AUTO_HATCH_EGGS    = false, -- ออโต้ฟักไข่ในคอกที่พร้อมแล้ว (Ready == true)
+    AUTO_EQUIP_BEST    = false, -- ออโต้ใส่สัตว์ที่ดีที่สุดลงคอก (EquipBestPets)
+    AUTO_UPGRADE_PEN   = false, -- ออโต้อัปเกรดขยายคอกสัตว์ (UpgradePen)
+    AUTO_UPGRADE_TRAIN = false, -- ออโต้อัปเกรดขอนไม้ฝึก (กดป้ายเมื่อเงินพอ)
+    AUTO_UPGRADE_INC   = false, -- ออโต้อัปเกรดตู้อบ 1-4 (กดป้ายเมื่อเงินพอ)
+    AUTO_BUY_AXE       = false, -- ออโต้ซื้อขวานใหม่ด้วย TimePoints
+    AUTO_GARDEN        = false, -- ออโต้เก็บ/ปลูกสวนกลายพันธุ์ (Mutation Garden)
+    AUTO_MOON_EGG      = false, -- ออโต้เปิด Moon Egg เมื่อครบเวลา
+
+    -- แท็บ 4: ระบบเสริม (Add-ons)
+    ESP_MUTATED_TREES  = false, -- ไฮไลต์ + แสดงป้ายชื่อต้นไม้กลายพันธุ์/ยักษ์
+    FAST_RUN           = false,
+    WALK_SPEED         = 65,    -- ความเร็ววิ่ง (ค่าเดิมของแมพ ~32)
+    HIGH_JUMP          = false,
+    JUMP_POWER         = 95,    -- แรงกระโดด (ค่าเดิมของแมพ = 50)
+    INF_JUMP           = false, -- กระโดดไม่จำกัดกลางอากาศ
+    NOCLIP             = false, -- ทะลุกำแพง/รั้ว/ต้นไม้
+    FLY                = false, -- บินมือถือ (ใช้จอยเดิน + หันมุมกล้อง)
+    FLY_SPEED          = 80,    -- ความเร็วบิน
+    ANTI_AFK           = true,  -- กันหลุด AFK 20 นาที
+
+    -- หน่วงเวลาทำงาน (วินาที)
+    CHOP_HIT_INTERVAL  = 0.22,
+    FRUIT_SCAN_DELAY   = 0.5,
+    FEED_INTERVAL      = 1.2,
+    HATCH_INTERVAL     = 2.0,
+    EQUIP_INTERVAL     = 8.0,
+    UPGRADE_INTERVAL   = 3.0,
+    ESP_INTERVAL       = 1.5,
+}
+
+-- ============================================================================
+-- [2] ล้างของเก่าถ้ากดรันซ้ำ (กันเมนูซ้อนและลูปค้าง)
+-- ============================================================================
+if type(_G.CHOP_EGG_HUB) == "table" and type(_G.CHOP_EGG_HUB.cleanupAll) == "function" then
+    pcall(_G.CHOP_EGG_HUB.cleanupAll)
+end
+
+-- ============================================================================
+-- [3] โหลดเซอร์วิสและข้อมูลจริงของแมพ
+-- ============================================================================
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CollectionService = game:GetService("CollectionService")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local VirtualUser       = game:GetService("VirtualUser")
+
+local lp        = Players.LocalPlayer
+local playerGui = lp:WaitForChild("PlayerGui")
+
+local function safeRequire(inst)
+    if not inst then return nil end
+    local ok, mod = pcall(require, inst)
+    if ok and type(mod) == "table" then return mod end
+    return nil
+end
+
+local EggGame   = ReplicatedStorage:FindFirstChild("EggGame")
+local Remotes   = EggGame and EggGame:FindFirstChild("Remotes")
+local ConfigMod = safeRequire(EggGame and EggGame:FindFirstChild("Config"))
+
+local TreeChopRemote      = Remotes and Remotes:FindFirstChild("TreeChop")
+local EquipBestRemote     = Remotes and Remotes:FindFirstChild("EquipBestPets")
+local UpgradePenRemote    = Remotes and Remotes:FindFirstChild("UpgradePen")
+local AxeShopRemote       = Remotes and Remotes:FindFirstChild("AxeShop")
+
+if not EggGame or not Remotes then
+    warn("[CHOP HUB] ไม่พบ ReplicatedStorage.EggGame.Remotes — กรุณาเช็คว่าอยู่ในแมพ Chop a Tree and Grow an Egg")
+    return
+end
+
+-- ============================================================================
+-- [4] สถานะภายในและฟังก์ชันช่วยเหลือพื้นฐาน
+-- ============================================================================
+local HUB = {
+    CONFIG          = CONFIG,
+    alive           = true,
+    statusText      = "พร้อมใช้งาน — แตะเลือกแท็บด้านบน",
+    statusListeners = {},
+    toggleUpdaters  = {},
+    uiCleanup       = nil,
+}
+
+local connections = {}
+local espFolder   = nil
+local origWalkSpeed, origJumpPower, origJumpHeight, origUseJumpPower = nil, nil, nil, nil
+local flyBV, flyBG = nil, nil
+local busyAction  = false -- กันหลายลูปวาร์ปตีกันพร้อมกัน
+
+local function track(conn)
+    if conn then table.insert(connections, conn) end
+    return conn
+end
+
+function HUB.setStatus(msg)
+    HUB.statusText = tostring(msg)
+    for _, fn in ipairs(HUB.statusListeners) do
+        pcall(fn, HUB.statusText)
+    end
+end
+
+local function getCharParts()
+    local char = lp.Character
+    if not char then return nil, nil, nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    local hrp = char:FindFirstChild("HumanoidRootPart") or char.PrimaryPart
+    return char, hum, hrp
+end
+
+local function captureOrigHumanoid(hum)
+    if not hum then return end
+    if origWalkSpeed == nil then origWalkSpeed = hum.WalkSpeed end
+    if origJumpPower == nil then origJumpPower = hum.JumpPower end
+    if origJumpHeight == nil then origJumpHeight = hum.JumpHeight end
+    if origUseJumpPower == nil then origUseJumpPower = hum.UseJumpPower end
+end
+
+function HUB.getMyPlot()
+    local plots = workspace:FindFirstChild("Plots")
+    if not plots then return nil, nil end
+    local pid = lp:GetAttribute("PlotId")
+    if pid then
+        local found = plots:FindFirstChild("Plot" .. tostring(pid))
+        if found then return found, pid end
+    end
+    for _, m in ipairs(plots:GetChildren()) do
+        local sign = m:FindFirstChild("PenSign", true)
+        if sign and sign:GetAttribute("OwnerUserId") == lp.UserId then
+            return m, m.Name
+        end
+    end
+    return nil, nil
+end
+
+function HUB.getMySpawnCFrame()
+    local plot = HUB.getMyPlot()
+    if not plot then return CFrame.new(-47.32, 3.5, 0) end
+    local sp = plot:FindFirstChild("Spawn")
+    if sp and sp:IsA("BasePart") then
+        return sp.CFrame
+    end
+    return plot:GetPivot()
+end
+
+-- วาร์ปด้วย CFrame โดยตรง (ไม่เดิน)
+function HUB.teleportTo(targetCF, yOffset)
+    if not targetCF then
+        HUB.setStatus("หาจุดวาร์ปไม่เจอ (โซนอาจยังไม่โหลด)")
+        return false
+    end
+    local _, _, hrp = getCharParts()
+    if not hrp then
+        HUB.setStatus("ไม่พบตัวละคร")
+        return false
+    end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.CFrame = targetCF + Vector3.new(0, yOffset or 3.5, 0)
+    return true
+end
+
+local function getPromptWorldPos(prompt)
+    if not prompt then return nil end
+    local parent = prompt.Parent
+    if parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Model") then
+        return parent:GetPivot().Position
+    end
+    return nil
+end
+
+-- กด ProximityPrompt โดยวาร์ปเข้าใกล้ก่อนถ้าไกลเกินระยะ
+local function triggerPromptNear(prompt, returnCF)
+    if not (prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled) then
+        return false
+    end
+    local pos = getPromptWorldPos(prompt)
+    local _, _, hrp = getCharParts()
+    if not (pos and hrp) then return false end
+
+    local maxDist = math.max(5, (prompt.MaxActivationDistance or 10) - 2)
+    local moved = false
+    if (hrp.Position - pos).Magnitude > maxDist then
+        HUB.teleportTo(CFrame.new(pos) * CFrame.new(0, 0, 3), 2.5)
+        moved = true
+        task.wait(0.14)
+    end
+
+    local ok = false
+    if type(fireproximityprompt) == "function" then
+        ok = pcall(fireproximityprompt, prompt)
+    end
+
+    if moved and returnCF then
+        task.wait(0.12)
+        HUB.teleportTo(returnCF, 3.2)
+    end
+    return ok
+end
+
+local function getZoneCFrame(zoneNum)
+    local lobby = workspace:FindFirstChild("Lobby")
+    local zones = lobby and lobby:FindFirstChild("TreeZones")
+    local zFolder = zones and zones:FindFirstChild("Zone" .. tostring(zoneNum))
+    if zFolder then
+        local g = zFolder:FindFirstChild("Ground")
+        if g and g:IsA("BasePart") then
+            return CFrame.new(g.Position.X, 4, g.Position.Z)
+        end
+        local trees = zFolder:FindFirstChild("Trees")
+        local firstTree = trees and trees:FindFirstChildOfClass("Model")
+        if firstTree then
+            local p = firstTree:GetPivot().Position
+            return CFrame.new(p.X, 4, p.Z)
+        end
+    end
+    -- พิกัดมาตรฐานจากสแกนจริง (Zone1 X=133, ขยับทีละ +56 studs) เผื่อ StreamingEnabled ยังไม่โหลดโซนไกล
+    return CFrame.new(133 + (zoneNum - 1) * 56, 4, 0)
+end
+
+local function isMutatedOrGiant(inst)
+    if not inst then return false end
+    local mut = inst:GetAttribute("Mutation")
+    local giant = tonumber(inst:GetAttribute("Giant")) or 0
+    if giant > 0 then return true end
+    if type(mut) == "string" and mut ~= "" and mut ~= "Normal" then
+        return true
+    end
+    return false
+end
+
+local function getAxeTool()
+    local char = lp.Character
+    if char then
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") and (child.Name == "Axe" or CollectionService:HasTag(child, "EggGameAxe")) then
+                return child, true
+            end
+        end
+    end
+    local bp = lp:FindFirstChild("Backpack")
+    if bp then
+        for _, child in ipairs(bp:GetChildren()) do
+            if child:IsA("Tool") and (child.Name == "Axe" or CollectionService:HasTag(child, "EggGameAxe")) then
+                return child, false
+            end
+        end
+    end
+    return nil, false
+end
+
+local function equipAxe()
+    local _, hum = getCharParts()
+    if not hum then return nil end
+    local axe, equipped = getAxeTool()
+    if axe and not equipped then
+        pcall(function() hum:EquipTool(axe) end)
+        task.wait(0.08)
+    end
+    return axe
+end
+
+local function findFruitTool()
+    local char = lp.Character
+    if char then
+        for _, t in ipairs(char:GetChildren()) do
+            if t:IsA("Tool") and t:GetAttribute("Fruit") ~= nil then
+                return t, true
+            end
+        end
+    end
+    local bp = lp:FindFirstChild("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") and t:GetAttribute("Fruit") ~= nil then
+                return t, false
+            end
+        end
+    end
+    return nil, false
+end
+
+-- ============================================================================
+-- [5] ระบบฟาร์มและอัปเกรดทั้งหมด (อ้างอิงจากโค้ดและสแกนจริงเท่านั้น)
+-- ============================================================================
+
+-- 5.1 หาต้นไม้ที่ยืนอยู่ตามเงื่อนไข
+local function findBestTree()
+    local _, _, hrp = getCharParts()
+    if not hrp then return nil end
+    local bestTree, bestDist = nil, math.huge
+
+    for _, tree in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if tree:IsA("Model") and tree.Parent and tree:GetAttribute("State") == "Standing" then
+            local hp = tonumber(tree:GetAttribute("Health")) or 1
+            local z = tonumber(tree:GetAttribute("Zone")) or 0
+            local zoneOk = (CONFIG.TARGET_ZONE == 0) or (z == CONFIG.TARGET_ZONE)
+            local mutOk = (not CONFIG.ONLY_MUTATED_TREE) or isMutatedOrGiant(tree)
+            if hp > 0 and zoneOk and mutOk then
+                local d = (tree:GetPivot().Position - hrp.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    bestTree = tree
+                end
+            end
+        end
+    end
+    return bestTree
+end
+
+-- 5.2 เก็บผลไม้ที่ตกอยู่บนพื้นแล้ววาร์ปกลับคอกเพื่อล็อกเข้ากระเป๋า
+local function pickupOneGroundFruit()
+    local gf = workspace:FindFirstChild("GroundFruits")
+    if not gf then return false end
+    local char, _, hrp = getCharParts()
+    if not (char and hrp) then return false end
+
+    -- ถ้าถือผลไม้อยู่แล้ว ให้วาร์ปกลับคอกเพื่อล็อกก่อน
+    if lp:GetAttribute("CarriedFruit") ~= nil or char:FindFirstChild("CarriedFruit") then
+        HUB.teleportTo(HUB.getMySpawnCFrame(), 3.2)
+        HUB.setStatus("วาร์ปกลับคอกเพื่อล็อกผลไม้เข้าตัว")
+        task.wait(0.8)
+        return true
+    end
+
+    local targetFruit, targetPrompt, bestDist = nil, nil, math.huge
+    for _, model in ipairs(gf:GetChildren()) do
+        if model:IsA("Model") then
+            local mutOk = (not CONFIG.ONLY_MUTATED_FRUIT) or isMutatedOrGiant(model)
+            if mutOk then
+                local prompt = model:FindFirstChild("BuyPrompt", true)
+                if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+                    local pos = getPromptWorldPos(prompt) or model:GetPivot().Position
+                    local d = (pos - hrp.Position).Magnitude
+                    if d < bestDist then
+                        bestDist = d
+                        targetFruit = model
+                        targetPrompt = prompt
+                    end
+                end
+            end
+        end
+    end
+
+    if not (targetFruit and targetPrompt) then
+        return false
+    end
+
+    local fPos = getPromptWorldPos(targetPrompt) or targetFruit:GetPivot().Position
+    HUB.teleportTo(CFrame.new(fPos), 2.8)
+    task.wait(0.14)
+    if targetPrompt.Parent and targetPrompt.Enabled and type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, targetPrompt)
+    end
+
+    -- รอให้สถานะถือผลไม้ขึ้น แล้ววาร์ปกลับคอกทันที
+    local t0 = os.clock()
+    while os.clock() - t0 < 1.2 do
+        if lp:GetAttribute("CarriedFruit") ~= nil or char:FindFirstChild("CarriedFruit") then
+            break
+        end
+        task.wait(0.08)
+    end
+
+    HUB.teleportTo(HUB.getMySpawnCFrame(), 3.2)
+    HUB.setStatus("เก็บผลไม้ " .. tostring(targetFruit:GetAttribute("Fruit") or targetFruit.Name) .. " -> กลับคอกแล้ว")
+
+    -- รอให้ผลไม้ถูกล็อกเข้ากระเป๋า
+    local t1 = os.clock()
+    while os.clock() - t1 < 1.5 do
+        if lp:GetAttribute("CarriedFruit") == nil and not char:FindFirstChild("CarriedFruit") then
+            break
+        end
+        task.wait(0.1)
+    end
+    return true
+end
+
+-- 5.3 ป้อนผลไม้ในกระเป๋าเข้าตู้อบที่เลือก (เช็ค ActionText ต้องเป็น Feed เท่านั้น ไม่เผลอหยิบไข่)
+local function feedOneFruit()
+    local fruitTool, equipped = findFruitTool()
+    if not fruitTool then return false end
+    local plot = HUB.getMyPlot()
+    local incs = plot and plot:FindFirstChild("Incubators")
+    local inc = incs and incs:FindFirstChild("Incubator" .. tostring(CONFIG.FEED_INCUBATOR))
+    if not inc then return false end
+
+    local prompt = inc:FindFirstChild("EggPrompt", true)
+    if not (prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled) then
+        return false
+    end
+
+    local _, hum = getCharParts()
+    if not hum then return false end
+    if not equipped then
+        pcall(function() hum:EquipTool(fruitTool) end)
+        task.wait(0.12)
+    end
+
+    local actionLower = string.lower(tostring(prompt.ActionText or ""))
+    if not string.find(actionLower, "feed", 1, true) then
+        return false
+    end
+
+    local ok = triggerPromptNear(prompt, nil)
+    if ok then
+        HUB.setStatus("ป้อน " .. tostring(fruitTool:GetAttribute("Fruit") or fruitTool.Name) .. " ให้ตู้อบ " .. tostring(CONFIG.FEED_INCUBATOR))
+    end
+    return ok
+end
+
+-- 5.4 ฟักไข่ในคอกที่พร้อมแล้ว (Ready == true)
+local function hatchReadyEggs()
+    local plot = HUB.getMyPlot()
+    local eggsFolder = plot and plot:FindFirstChild("Eggs")
+    if not eggsFolder then return 0 end
+    local hatched = 0
+    for _, egg in ipairs(eggsFolder:GetChildren()) do
+        if egg:IsA("Model") and egg:GetAttribute("Ready") == true then
+            local prompt = egg:FindFirstChild("HatchPrompt", true)
+            if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+                if triggerPromptNear(prompt, nil) then
+                    hatched = hatched + 1
+                    HUB.setStatus("ฟักไข่ " .. tostring(egg:GetAttribute("DisplayName") or egg.Name) .. " แล้ว!")
+                    task.wait(0.4)
+                end
+            end
+        end
+    end
+    return hatched
+end
+
+-- 5.5 อัปเกรดป้ายต่างๆ ด้วย ProximityPrompt (Training / Incubators / Garden / MoonEgg)
+local function tryUpgradeTraining()
+    local plot = HUB.getMyPlot()
+    local base = plot and plot:FindFirstChild("Base")
+    local train = base and base:FindFirstChild("Training")
+    local sign = train and train:FindFirstChild("TrainingSign")
+    local prompt = sign and sign:FindFirstChild("UpgradePrompt", true)
+    if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+        local _, _, hrp = getCharParts()
+        local prevCF = hrp and hrp.CFrame or nil
+        if triggerPromptNear(prompt, prevCF) then
+            HUB.setStatus("อัปเกรดขอนไม้ฝึก (Training) แล้ว")
+            return true
+        end
+    end
+    return false
+end
+
+local function tryUpgradeIncubators()
+    local plot = HUB.getMyPlot()
+    local incs = plot and plot:FindFirstChild("Incubators")
+    if not incs then return false end
+    local _, _, hrp = getCharParts()
+    local prevCF = hrp and hrp.CFrame or nil
+    for i = 1, 4 do
+        local sign = incs:FindFirstChild("UpgradeSign" .. tostring(i))
+        local prompt = sign and sign:FindFirstChild("UpgradePrompt", true)
+        if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+            if triggerPromptNear(prompt, prevCF) then
+                HUB.setStatus("อัปเกรดตู้อบ #" .. tostring(i) .. " แล้ว")
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function tryBuyNextAxe()
+    if not (AxeShopRemote and AxeShopRemote:IsA("RemoteFunction") and ConfigMod and ConfigMod.Axes and ConfigMod.Axes.List) then
+        return false
+    end
+    local list = ConfigMod.Axes.List
+    local curLv = math.floor(tonumber(lp:GetAttribute("AxeLevel")) or 0)
+    local nextLv = curLv + 1
+    local nextAxe = list[nextLv]
+    if not nextAxe then return false end
+    local pts = tonumber(lp:GetAttribute("TimePoints")) or 0
+    if pts >= (nextAxe.Price or math.huge) then
+        local ok, res = pcall(function() return AxeShopRemote:InvokeServer("Buy", nextLv) end)
+        if ok and res == true then
+            pcall(function() AxeShopRemote:InvokeServer("Equip", nextLv) end)
+            HUB.setStatus("ซื้อและสวมขวานใหม่: " .. tostring(nextAxe.Name or ("Lv." .. nextLv)))
+            return true
+        end
+    end
+    return false
+end
+
+local function tryGardenInteract()
+    local plot = HUB.getMyPlot()
+    local base = plot and plot:FindFirstChild("Base")
+    local garden = base and base:FindFirstChild("Garden")
+    local prompt = garden and garden:FindFirstChild("GardenPrompt", true)
+    if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled and prompt:GetAttribute("Usable") == true then
+        local _, _, hrp = getCharParts()
+        local prevCF = hrp and hrp.CFrame or nil
+        if triggerPromptNear(prompt, prevCF) then
+            HUB.setStatus("จัดการสวนกลายพันธุ์ (" .. tostring(prompt.ActionText) .. ") แล้ว")
+            return true
+        end
+    end
+    return false
+end
+
+local function tryOpenMoonEgg()
+    local plot = HUB.getMyPlot()
+    local moon = plot and plot:FindFirstChild("MoonEgg")
+    local prompt = moon and moon:FindFirstChild("OpenMoonEgg", true)
+    if prompt and prompt:IsA("ProximityPrompt") and prompt.Enabled then
+        local _, _, hrp = getCharParts()
+        local prevCF = hrp and hrp.CFrame or nil
+        if triggerPromptNear(prompt, prevCF) then
+            HUB.setStatus("เปิด Moon Egg เรียบร้อย!")
+            return true
+        end
+    end
+    return false
+end
+
+-- ============================================================================
+-- [6] ระบบเสริม (ESP ต้นไม้กลายพันธุ์/ยักษ์ + Movement + Fly + Noclip + AFK)
+-- ============================================================================
+local function clearESP()
+    if espFolder and espFolder.Parent then
+        espFolder:Destroy()
+    end
+    espFolder = nil
+end
+
+local function refreshTreeESP()
+    clearESP()
+    if not (HUB.alive and CONFIG.ESP_MUTATED_TREES) then return end
+    espFolder = Instance.new("Folder")
+    espFolder.Name = "ChopEggTreeESP"
+    espFolder.Parent = playerGui
+
+    local _, _, hrp = getCharParts()
+    for _, tree in ipairs(CollectionService:GetTagged("FruitTree")) do
+        if tree:IsA("Model") and tree.Parent and tree:GetAttribute("State") == "Standing" and isMutatedOrGiant(tree) then
+            local hl = Instance.new("Highlight")
+            hl.Adornee = tree
+            hl.FillColor = Color3.fromRGB(255, 200, 40)
+            hl.FillTransparency = 0.65
+            hl.OutlineColor = Color3.fromRGB(255, 255, 120)
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.Parent = espFolder
+
+            local bb = Instance.new("BillboardGui")
+            bb.Adornee = tree
+            bb.Size = UDim2.fromOffset(170, 40)
+            bb.StudsOffset = Vector3.new(0, 14, 0)
+            bb.AlwaysOnTop = true
+            bb.Parent = espFolder
+
+            local mut = tostring(tree:GetAttribute("Mutation") or "Normal")
+            local giant = tonumber(tree:GetAttribute("Giant")) or 0
+            local fruit = tostring(tree:GetAttribute("Fruit") or tree.Name)
+            local z = tostring(tree:GetAttribute("Zone") or "?")
+            local distStr = ""
+            if hrp then
+                distStr = string.format(" [%.0fm]", (tree:GetPivot().Position - hrp.Position).Magnitude)
+            end
+            local tag = giant > 0 and ("GIANT " .. tostring(giant) .. " ") or ""
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.fromScale(1, 1)
+            lbl.BackgroundTransparency = 1
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextSize = 13
+            lbl.TextColor3 = Color3.fromRGB(255, 235, 95)
+            lbl.TextStrokeTransparency = 0.2
+            lbl.Text = string.format("Z%s %s%s (%s)%s", z, tag, fruit, mut, distStr)
+            lbl.Parent = bb
+        end
+    end
+end
+
+function HUB.applyMovementStats()
+    local _, hum = getCharParts()
+    if not hum then return end
+    captureOrigHumanoid(hum)
+    if CONFIG.FAST_RUN then
+        hum.WalkSpeed = CONFIG.WALK_SPEED
+    elseif origWalkSpeed then
+        hum.WalkSpeed = origWalkSpeed
+    end
+    if CONFIG.HIGH_JUMP then
+        hum.UseJumpPower = true
+        hum.JumpPower = CONFIG.JUMP_POWER
+    else
+        if origUseJumpPower ~= nil then hum.UseJumpPower = origUseJumpPower end
+        if origJumpPower then hum.JumpPower = origJumpPower end
+        if origJumpHeight then hum.JumpHeight = origJumpHeight end
+    end
+end
+
+function HUB.stopFly()
+    if flyBV then pcall(function() flyBV:Destroy() end) flyBV = nil end
+    if flyBG then pcall(function() flyBG:Destroy() end) flyBG = nil end
+    local _, hum = getCharParts()
+    if hum then pcall(function() hum.PlatformStand = false end) end
+end
+
+function HUB.restoreNoclip()
+    local char = lp.Character
+    if not char then return end
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+            part.CanCollide = true
+        end
+    end
+end
+
+-- Anti-AFK
+track(lp.Idled:Connect(function()
+    if HUB.alive and CONFIG.ANTI_AFK then
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end))
+
+-- Infinite Jump
+track(UserInputService.JumpRequest:Connect(function()
+    if not (HUB.alive and CONFIG.INF_JUMP) then return end
+    local _, hum = getCharParts()
+    if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+end))
+
+-- ต่อระบบเสริมเมื่อตัวละครเกิดใหม่
+track(lp.CharacterAdded:Connect(function(char)
+    origWalkSpeed, origJumpPower, origJumpHeight, origUseJumpPower = nil, nil, nil, nil
+    HUB.stopFly()
+    local hum = char:WaitForChild("Humanoid", 10)
+    if hum and HUB.alive then
+        task.wait(0.2)
+        HUB.applyMovementStats()
+    end
+end))
+
+-- Stepped Loop สำหรับ Noclip / Fly / WalkSpeed
+track(RunService.Stepped:Connect(function()
+    if not HUB.alive then return end
+    local char, hum, hrp = getCharParts()
+    if not (char and hum and hrp) then return end
+
+    if CONFIG.NOCLIP then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end
+
+    if CONFIG.FAST_RUN and hum.WalkSpeed ~= CONFIG.WALK_SPEED then
+        hum.WalkSpeed = CONFIG.WALK_SPEED
+    end
+
+    if CONFIG.FLY then
+        if not flyBV or flyBV.Parent ~= hrp then
+            HUB.stopFly()
+            flyBV = Instance.new("BodyVelocity")
+            flyBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+            flyBV.Velocity = Vector3.zero
+            flyBV.Parent = hrp
+
+            flyBG = Instance.new("BodyGyro")
+            flyBG.MaxTorque = Vector3.new(1e6, 1e6, 1e6)
+            flyBG.P = 9000
+            flyBG.CFrame = hrp.CFrame
+            flyBG.Parent = hrp
+        end
+        hum.PlatformStand = true
+        local cam = workspace.CurrentCamera
+        if cam then
+            flyBG.CFrame = cam.CFrame
+            local move = hum.MoveDirection
+            if move.Magnitude > 0.05 then
+                local flatLook  = Vector3.new(cam.CFrame.LookVector.X, 0, cam.CFrame.LookVector.Z)
+                local flatRight = Vector3.new(cam.CFrame.RightVector.X, 0, cam.CFrame.RightVector.Z)
+                local fwd  = flatLook.Magnitude > 0.01 and move:Dot(flatLook.Unit) or 0
+                local side = flatRight.Magnitude > 0.01 and move:Dot(flatRight.Unit) or 0
+                local dir  = cam.CFrame.LookVector * fwd + cam.CFrame.RightVector * side
+                flyBV.Velocity = (dir.Magnitude > 0.01 and dir.Unit or Vector3.zero) * CONFIG.FLY_SPEED
+            else
+                flyBV.Velocity = Vector3.zero
+            end
+        end
+    elseif flyBV then
+        HUB.stopFly()
+    end
+end))
+
+-- ============================================================================
+-- [7] ลูปฟาร์มอัตโนมัติ (จัดลำดับคิววาร์ปไม่ให้ชนกัน)
+-- ============================================================================
+
+-- ลูปหลัก: เก็บผลไม้ -> ตัดต้นไม้ -> ป้อนไข่ -> ฟักไข่
+task.spawn(function()
+    while HUB.alive do
+        if not busyAction then
+            -- 1) ถ้าเปิดเก็บผลไม้ และมีผลไม้ตกพื้น (หรือถืออยู่) ให้เก็บและวาร์ปกลับคอกก่อน
+            if CONFIG.AUTO_PICKUP_FRUIT then
+                busyAction = true
+                local picked = false
+                pcall(function() picked = pickupOneGroundFruit() end)
+                busyAction = false
+                if picked then
+                    task.wait(0.25)
+                    continue
+                end
+            end
+
+            -- 2) ออโต้ป้อนผลไม้ในกระเป๋าเข้าตู้อบ
+            if CONFIG.AUTO_FEED_EGG and findFruitTool() ~= nil then
+                busyAction = true
+                pcall(feedOneFruit)
+                busyAction = false
+                task.wait(CONFIG.FEED_INTERVAL)
+                continue
+            end
+
+            -- 3) ออโต้ฟักไข่ในคอกที่พร้อมแล้ว
+            if CONFIG.AUTO_HATCH_EGGS then
+                busyAction = true
+                local n = 0
+                pcall(function() n = hatchReadyEggs() end)
+                busyAction = false
+                if n > 0 then
+                    task.wait(0.5)
+                    continue
+                end
+            end
+
+            -- 4) ออโต้ตัดต้นไม้
+            if CONFIG.AUTO_CHOP and TreeChopRemote then
+                busyAction = true
+                local tree = findBestTree()
+                if not tree and CONFIG.TARGET_ZONE > 0 then
+                    -- วาร์ปไปโซนที่เลือกเพื่อให้ StreamingEnabled โหลดต้นไม้ในโซนนั้น
+                    HUB.teleportTo(getZoneCFrame(CONFIG.TARGET_ZONE), 3.5)
+                    HUB.setStatus("กำลังโหลดต้นไม้ใน Zone " .. tostring(CONFIG.TARGET_ZONE) .. "...")
+                    task.wait(0.8)
+                    tree = findBestTree()
+                end
+
+                if tree and tree.Parent then
+                    equipAxe()
+                    local tPos = tree:GetPivot().Position
+                    HUB.teleportTo(CFrame.new(tPos + Vector3.new(0, 0, 5.5), tPos), 2.5)
+                    HUB.setStatus(string.format("กำลังตัด %s (Z%s | %s)",
+                        tostring(tree:GetAttribute("Fruit") or tree.Name),
+                        tostring(tree:GetAttribute("Zone") or "?"),
+                        tostring(tree:GetAttribute("Mutation") or "Normal")))
+
+                    local startChop = os.clock()
+                    while HUB.alive and CONFIG.AUTO_CHOP and tree.Parent
+                        and tree:GetAttribute("State") == "Standing"
+                        and (tonumber(tree:GetAttribute("Health")) or 1) > 0 do
+                        -- ถ้ามีผลไม้หล่นระหว่างตัดและเปิดเก็บผลไม้ไว้ ให้เบรกไปเก็บ
+                        if os.clock() - startChop > 20 then break end
+                        pcall(function() TreeChopRemote:FireServer(tree) end)
+                        task.wait(CONFIG.CHOP_HIT_INTERVAL)
+                    end
+
+                    -- รอผลไม้ร่วงลงพื้นถ้าเปิดออโต้เก็บผลไม้
+                    if CONFIG.AUTO_PICKUP_FRUIT and tree:GetAttribute("State") ~= "Standing" then
+                        task.wait(1.45)
+                    end
+                else
+                    HUB.setStatus("ไม่พบต้นไม้ตามเงื่อนไข — รอเกิดใหม่")
+                    task.wait(1.0)
+                end
+                busyAction = false
+            else
+                task.wait(0.35)
+            end
+        else
+            task.wait(0.2)
+        end
+    end
+end)
+
+-- ลูปใส่สัตว์เก่งสุด (EquipBestPets)
+task.spawn(function()
+    while HUB.alive do
+        if CONFIG.AUTO_EQUIP_BEST and EquipBestRemote then
+            pcall(function() EquipBestRemote:FireServer() end)
+        end
+        task.wait(CONFIG.EQUIP_INTERVAL)
+    end
+end)
+
+-- ลูปอัปเกรด & ของฟรีในคอก (Pen / Training / Incubator / Axe / Garden / MoonEgg)
+task.spawn(function()
+    while HUB.alive do
+        if CONFIG.AUTO_UPGRADE_PEN and UpgradePenRemote then
+            pcall(function() UpgradePenRemote:FireServer() end)
+        end
+        if CONFIG.AUTO_BUY_AXE then
+            pcall(tryBuyNextAxe)
+        end
+        if not busyAction then
+            if CONFIG.AUTO_UPGRADE_TRAIN then
+                busyAction = true
+                pcall(tryUpgradeTraining)
+                busyAction = false
+            end
+            if CONFIG.AUTO_UPGRADE_INC then
+                busyAction = true
+                pcall(tryUpgradeIncubators)
+                busyAction = false
+            end
+            if CONFIG.AUTO_GARDEN then
+                busyAction = true
+                pcall(tryGardenInteract)
+                busyAction = false
+            end
+            if CONFIG.AUTO_MOON_EGG then
+                busyAction = true
+                pcall(tryOpenMoonEgg)
+                busyAction = false
+            end
+        end
+        task.wait(CONFIG.UPGRADE_INTERVAL)
+    end
+end)
+
+-- ลูปอัปเดต ESP ต้นไม้กลายพันธุ์/ยักษ์
+task.spawn(function()
+    while HUB.alive do
+        if CONFIG.ESP_MUTATED_TREES then
+            pcall(refreshTreeESP)
+        elseif espFolder then
+            clearESP()
+        end
+        task.wait(CONFIG.ESP_INTERVAL)
+    end
+end)
+
+-- ============================================================================
+-- [8] เมนู UI สำหรับมือถือ (ปุ่มลอย CHOP HUB + 4 แท็บ + แยกแตะกับลาก)
+-- ============================================================================
+local uiConns = {}
+local function trackUI(c)
+    if c then table.insert(uiConns, c) end
+    return c
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ChopTreeGrowEggHub"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 100
+gui.Parent = playerGui
+
+local function round(obj, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 8)
+    c.Parent = obj
+    return c
+end
+
+local function stroke(obj, thick, col)
+    local s = Instance.new("UIStroke")
+    s.Thickness = thick or 1.5
+    s.Color = col or Color3.fromRGB(65, 82, 72)
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = obj
+    return s
+end
+
+local function makeDraggable(handle, target, onTap)
+    local dragging, moved = false, false
+    local dragStart, startPos
+    trackUI(handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            moved = false
+            dragStart = input.Position
+            startPos = target.Position
+        end
+    end))
+    trackUI(UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseMovement) then
+            local delta = input.Position - dragStart
+            if delta.Magnitude > 8 then moved = true end
+            target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end))
+    trackUI(UserInputService.InputEnded:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1) then
+            dragging = false
+            if not moved and onTap then pcall(onTap) end
+        end
+    end))
+end
+
+local floatBtn = Instance.new("TextButton")
+floatBtn.Name = "FloatToggle"
+floatBtn.Size = UDim2.fromOffset(80, 34)
+floatBtn.Position = UDim2.new(0, 14, 0.22, 0)
+floatBtn.BackgroundColor3 = Color3.fromRGB(28, 44, 34)
+floatBtn.TextColor3 = Color3.fromRGB(130, 255, 140)
+floatBtn.Font = Enum.Font.GothamBold
+floatBtn.TextSize = 13
+floatBtn.Text = "CHOP HUB"
+floatBtn.AutoButtonColor = false
+floatBtn.Parent = gui
+round(floatBtn, 10)
+stroke(floatBtn, 2, Color3.fromRGB(80, 220, 105))
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.Size = UDim2.fromOffset(334, 320)
+main.Position = UDim2.new(0.5, -167, 0.5, -160)
+main.BackgroundColor3 = Color3.fromRGB(20, 26, 24)
+main.BorderSizePixel = 0
+main.Parent = gui
+round(main, 12)
+stroke(main, 2, Color3.fromRGB(64, 112, 82))
+
+makeDraggable(floatBtn, floatBtn, function()
+    main.Visible = not main.Visible
+end)
+
+local topBar = Instance.new("Frame")
+topBar.Size = UDim2.new(1, 0, 0, 36)
+topBar.BackgroundColor3 = Color3.fromRGB(28, 42, 34)
+topBar.BorderSizePixel = 0
+topBar.Parent = main
+round(topBar, 12)
+makeDraggable(topBar, main, nil)
+
+local titleLbl = Instance.new("TextLabel")
+titleLbl.Size = UDim2.new(1, -112, 1, 0)
+titleLbl.Position = UDim2.fromOffset(10, 0)
+titleLbl.BackgroundTransparency = 1
+titleLbl.Text = "CHOP TREE & EGG HUB"
+titleLbl.TextColor3 = Color3.fromRGB(145, 255, 155)
+titleLbl.Font = Enum.Font.GothamBold
+titleLbl.TextSize = 13
+titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+titleLbl.Parent = topBar
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.fromOffset(44, 24)
+minBtn.Position = UDim2.new(1, -102, 0.5, -12)
+minBtn.BackgroundColor3 = Color3.fromRGB(52, 74, 64)
+minBtn.TextColor3 = Color3.new(1, 1, 1)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 12
+minBtn.Text = "พับ"
+minBtn.Parent = topBar
+round(minBtn, 6)
+minBtn.Activated:Connect(function() main.Visible = false end)
+
+local killBtn = Instance.new("TextButton")
+killBtn.Size = UDim2.fromOffset(50, 24)
+killBtn.Position = UDim2.new(1, -54, 0.5, -12)
+killBtn.BackgroundColor3 = Color3.fromRGB(185, 50, 58)
+killBtn.TextColor3 = Color3.new(1, 1, 1)
+killBtn.Font = Enum.Font.GothamBold
+killBtn.TextSize = 11
+killBtn.Text = "ปิดถาวร"
+killBtn.Parent = topBar
+round(killBtn, 6)
+
+local tabBar = Instance.new("Frame")
+tabBar.Size = UDim2.new(1, -16, 0, 30)
+tabBar.Position = UDim2.fromOffset(8, 42)
+tabBar.BackgroundTransparency = 1
+tabBar.Parent = main
+
+local tabLayout = Instance.new("UIListLayout")
+tabLayout.FillDirection = Enum.FillDirection.Horizontal
+tabLayout.Padding = UDim.new(0, 5)
+tabLayout.Parent = tabBar
+
+local pagesHost = Instance.new("Frame")
+pagesHost.Size = UDim2.new(1, -16, 1, -106)
+pagesHost.Position = UDim2.fromOffset(8, 76)
+pagesHost.BackgroundTransparency = 1
+pagesHost.Parent = main
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 22)
+statusLabel.Position = UDim2.new(0, 8, 1, -25)
+statusLabel.BackgroundColor3 = Color3.fromRGB(14, 20, 18)
+statusLabel.TextColor3 = Color3.fromRGB(165, 240, 195)
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.TextSize = 11
+statusLabel.Text = "สถานะ: " .. HUB.statusText
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.Parent = main
+round(statusLabel, 6)
+local stPad = Instance.new("UIPadding")
+stPad.PaddingLeft = UDim.new(0, 8)
+stPad.Parent = statusLabel
+
+local function onStatusUpdate(msg)
+    if statusLabel and statusLabel.Parent then
+        statusLabel.Text = "สถานะ: " .. tostring(msg)
+    end
+end
+table.insert(HUB.statusListeners, onStatusUpdate)
+
+local tabButtons, tabPages = {}, {}
+
+local function selectTab(name)
+    for k, page in pairs(tabPages) do page.Visible = (k == name) end
+    for k, btn in pairs(tabButtons) do
+        btn.BackgroundColor3 = (k == name) and Color3.fromRGB(46, 156, 86) or Color3.fromRGB(36, 48, 42)
+    end
+end
+
+local function createTab(name, label)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0.25, -4, 1, 0)
+    btn.BackgroundColor3 = Color3.fromRGB(36, 48, 42)
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = label
+    btn.Parent = tabBar
+    round(btn, 6)
+
+    local scroll = Instance.new("ScrollingFrame")
+    scroll.Size = UDim2.fromScale(1, 1)
+    scroll.BackgroundTransparency = 1
+    scroll.BorderSizePixel = 0
+    scroll.ScrollBarThickness = 4
+    scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    scroll.CanvasSize = UDim2.new()
+    scroll.Visible = false
+    scroll.Parent = pagesHost
+
+    local lay = Instance.new("UIListLayout")
+    lay.Padding = UDim.new(0, 6)
+    lay.Parent = scroll
+
+    local pad = Instance.new("UIPadding")
+    pad.PaddingRight = UDim.new(0, 6)
+    pad.PaddingBottom = UDim.new(0, 6)
+    pad.Parent = scroll
+
+    btn.Activated:Connect(function() selectTab(name) end)
+    tabButtons[name] = btn
+    tabPages[name] = scroll
+    return scroll
+end
+
+local function addToggle(parent, text, configKey, onChange)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, 0, 0, 32)
+    row.BackgroundColor3 = Color3.fromRGB(30, 40, 36)
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = parent
+    round(row, 8)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -68, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = text
+    lbl.TextColor3 = Color3.fromRGB(235, 248, 240)
+    lbl.Font = Enum.Font.GothamSemibold
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local pill = Instance.new("TextLabel")
+    pill.Size = UDim2.fromOffset(50, 22)
+    pill.Position = UDim2.new(1, -58, 0.5, -11)
+    pill.Font = Enum.Font.GothamBold
+    pill.TextSize = 11
+    pill.TextColor3 = Color3.new(1, 1, 1)
+    pill.Parent = row
+    round(pill, 6)
+
+    local function refresh()
+        local on = CONFIG[configKey] == true
+        pill.Text = on and "เปิด" or "ปิด"
+        pill.BackgroundColor3 = on and Color3.fromRGB(46, 175, 86) or Color3.fromRGB(95, 52, 62)
+    end
+    HUB.toggleUpdaters[configKey] = refresh
+    refresh()
+
+    row.Activated:Connect(function()
+        CONFIG[configKey] = not CONFIG[configKey]
+        refresh()
+        if onChange then pcall(onChange, CONFIG[configKey]) end
+    end)
+    return row
+end
+
+local function addAction(parent, text, color, callback)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 32)
+    btn.BackgroundColor3 = color or Color3.fromRGB(46, 128, 84)
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 12
+    btn.Text = text
+    btn.Parent = parent
+    round(btn, 8)
+    btn.Activated:Connect(function() pcall(callback) end)
+    return btn
+end
+
+local function addStepper(parent, label, configKey, step, minVal, maxVal, formatter, onChange)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, 0, 0, 30)
+    row.BackgroundColor3 = Color3.fromRGB(26, 34, 30)
+    row.Parent = parent
+    round(row, 8)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -108, 1, 0)
+    lbl.Position = UDim2.fromOffset(10, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.TextColor3 = Color3.fromRGB(210, 235, 220)
+    lbl.Font = Enum.Font.Gotham
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local minus = Instance.new("TextButton")
+    minus.Size = UDim2.fromOffset(36, 22)
+    minus.Position = UDim2.new(1, -84, 0.5, -11)
+    minus.BackgroundColor3 = Color3.fromRGB(58, 78, 68)
+    minus.TextColor3 = Color3.new(1, 1, 1)
+    minus.Font = Enum.Font.GothamBold
+    minus.TextSize = 14
+    minus.Text = "-"
+    minus.Parent = row
+    round(minus, 6)
+
+    local plus = Instance.new("TextButton")
+    plus.Size = UDim2.fromOffset(36, 22)
+    plus.Position = UDim2.new(1, -42, 0.5, -11)
+    plus.BackgroundColor3 = Color3.fromRGB(58, 78, 68)
+    plus.TextColor3 = Color3.new(1, 1, 1)
+    plus.Font = Enum.Font.GothamBold
+    plus.TextSize = 14
+    plus.Text = "+"
+    plus.Parent = row
+    round(plus, 6)
+
+    local function updateLbl()
+        local val = CONFIG[configKey]
+        lbl.Text = formatter and formatter(val) or string.format("%s: %d", label, val)
+    end
+    updateLbl()
+
+    minus.Activated:Connect(function()
+        CONFIG[configKey] = math.max(minVal, CONFIG[configKey] - step)
+        updateLbl()
+        if onChange then pcall(onChange, CONFIG[configKey]) end
+    end)
+    plus.Activated:Connect(function()
+        CONFIG[configKey] = math.min(maxVal, CONFIG[configKey] + step)
+        updateLbl()
+        if onChange then pcall(onChange, CONFIG[configKey]) end
+    end)
+end
+
+-- สร้างทั้ง 4 แท็บ
+local pageFarm = createTab("farm", "ฟาร์มไม้")
+local pageBase = createTab("base", "คอก/อัป")
+local pageWarp = createTab("warp", "วาร์ป")
+local pageAdd  = createTab("add",  "ระบบเสริม")
+
+-- แท็บ 1: ฟาร์มต้นไม้ ผลไม้ และป้อนไข่
+addToggle(pageFarm, "ออโต้ตัดต้นไม้ (Auto Chop)", "AUTO_CHOP", function(on)
+    HUB.setStatus(on and "เปิดออโต้ตัดต้นไม้" or "ปิดออโต้ตัดต้นไม้")
+end)
+addStepper(pageFarm, "โซนต้นไม้", "TARGET_ZONE", 1, 0, 13, function(v)
+    return v == 0 and "โซนตัดไม้: ทุกโซนที่โหลด" or ("โซนตัดไม้: Zone " .. tostring(v))
+end)
+addToggle(pageFarm, "ตัดเฉพาะต้นกลายพันธุ์ / ต้นยักษ์", "ONLY_MUTATED_TREE")
+addToggle(pageFarm, "ออโต้เก็บผลไม้ + วาร์ปกลับคอก", "AUTO_PICKUP_FRUIT")
+addToggle(pageFarm, "เก็บเฉพาะผลไม้กลายพันธุ์ / ยักษ์", "ONLY_MUTATED_FRUIT")
+addToggle(pageFarm, "ออโต้ป้อนผลไม้ในกระเป๋าให้ไข่", "AUTO_FEED_EGG")
+addStepper(pageFarm, "ตู้อบที่จะป้อน", "FEED_INCUBATOR", 1, 1, 4, function(v)
+    return "ตู้อบเป้าหมาย: Incubator " .. tostring(v)
+end)
+
+-- แท็บ 2: คอกสัตว์ และอัปเกรด
+addToggle(pageBase, "ออโต้ฟักไข่ในคอกที่พร้อมแล้ว", "AUTO_HATCH_EGGS")
+addToggle(pageBase, "ออโต้ใส่สัตว์เก่งสุด (Equip Best)", "AUTO_EQUIP_BEST")
+addAction(pageBase, "กดใส่สัตว์เก่งสุดตอนนี้", Color3.fromRGB(48, 152, 86), function()
+    if EquipBestRemote then
+        pcall(function() EquipBestRemote:FireServer() end)
+        HUB.setStatus("ส่งคำสั่งใส่สัตว์เก่งสุดแล้ว")
+    end
+end)
+addToggle(pageBase, "ออโต้อัปเกรดคอกสัตว์ (Upgrade Pen)", "AUTO_UPGRADE_PEN")
+addToggle(pageBase, "ออโต้อัปเกรดขอนไม้ฝึก (Training)", "AUTO_UPGRADE_TRAIN")
+addToggle(pageBase, "ออโต้อัปเกรดตู้อบ 1-4 (Incubators)", "AUTO_UPGRADE_INC")
+addToggle(pageBase, "ออโต้ซื้อขวานใหม่ (TimePoints)", "AUTO_BUY_AXE")
+addToggle(pageBase, "ออโต้เก็บ/ปลูกสวนกลายพันธุ์", "AUTO_GARDEN")
+addToggle(pageBase, "ออโต้เปิด Moon Egg เมื่อพร้อม", "AUTO_MOON_EGG")
+
+-- แท็บ 3: วาร์ปจุดสำคัญ
+addAction(pageWarp, "วาร์ปกลับคอกตัวเอง (My Plot)", Color3.fromRGB(46, 138, 198), function()
+    if HUB.teleportTo(HUB.getMySpawnCFrame(), 3.2) then HUB.setStatus("วาร์ปกลับคอกตัวเองแล้ว") end
+end)
+addAction(pageWarp, "วาร์ปไปขอนไม้ฝึก (Training Log)", Color3.fromRGB(46, 138, 198), function()
+    local plot = HUB.getMyPlot()
+    local log = plot and plot:FindFirstChild("TrainingLog", true)
+    if log and HUB.teleportTo(log:GetPivot() * CFrame.new(0, 0, 5), 3.0) then
+        HUB.setStatus("วาร์ปไปขอนไม้ฝึกแล้ว")
+    else
+        HUB.setStatus("ไม่พบขอนไม้ฝึกในคอก")
+    end
+end)
+addAction(pageWarp, "วาร์ปไปสวนกลายพันธุ์ (Garden)", Color3.fromRGB(46, 156, 98), function()
+    local plot = HUB.getMyPlot()
+    local pot = plot and plot:FindFirstChild("PotSoil", true)
+    if pot and pot:IsA("BasePart") and HUB.teleportTo(pot.CFrame * CFrame.new(0, 0, 4), 2.5) then
+        HUB.setStatus("วาร์ปไปสวนกลายพันธุ์แล้ว")
+    else
+        HUB.setStatus("ไม่พบสวนกลายพันธุ์")
+    end
+end)
+addAction(pageWarp, "วาร์ปไปโซนตัดไม้ที่เลือก (ตามแท็บฟาร์มไม้)", Color3.fromRGB(64, 152, 74), function()
+    local z = math.max(1, CONFIG.TARGET_ZONE)
+    if HUB.teleportTo(getZoneCFrame(z), 3.5) then
+        HUB.setStatus("วาร์ปไป Zone " .. tostring(z) .. " แล้ว")
+    end
+end)
+addAction(pageWarp, "วาร์ปไปลานกลาง / ป้ายกลายพันธุ์", Color3.fromRGB(88, 118, 165), function()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local jungle = lobby and lobby:FindFirstChild("Jungle")
+    local board = jungle and jungle:FindFirstChild("MutationBoard")
+    local cf = board and (board:GetPivot() * CFrame.new(8, 0, 0)) or CFrame.new(-47.32, 3.5, 0)
+    if HUB.teleportTo(cf, 3.0) then HUB.setStatus("วาร์ปไปลานกลางแล้ว") end
+end)
+addAction(pageWarp, "วาร์ปไปร้านขวาน (Axe Shop)", Color3.fromRGB(168, 112, 42), function()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local shop = lobby and lobby:FindFirstChild("AxeShop")
+    local pad = shop and shop:FindFirstChild("Pad")
+    local cf = (pad and pad:IsA("BasePart") and pad.CFrame) or (shop and shop:GetPivot())
+    if cf and HUB.teleportTo(cf, 3.2) then HUB.setStatus("วาร์ปไปร้านขวานแล้ว") else HUB.setStatus("ไม่พบร้านขวาน") end
+end)
+addAction(pageWarp, "วาร์ปไปร้านคริสต์มาส (Christmas Shop)", Color3.fromRGB(185, 58, 66), function()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local shop = lobby and lobby:FindFirstChild("ChristmasShop")
+    local pad = shop and shop:FindFirstChild("Pad")
+    local cf = (pad and pad:IsA("BasePart") and pad.CFrame) or (shop and shop:GetPivot())
+    if cf and HUB.teleportTo(cf, 3.2) then HUB.setStatus("วาร์ปไปร้านคริสต์มาสแล้ว") else HUB.setStatus("ไม่พบร้านคริสต์มาส") end
+end)
+addAction(pageWarp, "วาร์ปไปร้านสัตว์ขี่ (Mount Shop)", Color3.fromRGB(132, 76, 198), function()
+    local lobby = workspace:FindFirstChild("Lobby")
+    local shop = lobby and lobby:FindFirstChild("MountShop")
+    local cf = shop and shop:GetPivot() or CFrame.new(30, 3.5, 13.9)
+    if HUB.teleportTo(cf, 3.2) then HUB.setStatus("วาร์ปไปร้านสัตว์ขี่แล้ว") end
+end)
+
+-- แท็บ 4: ระบบเสริม (Add-ons)
+addToggle(pageAdd, "ESP ต้นไม้กลายพันธุ์ / ต้นยักษ์", "ESP_MUTATED_TREES", function(on)
+    if on then pcall(refreshTreeESP) else clearESP() end
+end)
+addToggle(pageAdd, "วิ่งเร็ว (WalkSpeed)", "FAST_RUN", function() HUB.applyMovementStats() end)
+addStepper(pageAdd, "ความเร็ววิ่ง", "WALK_SPEED", 10, 20, 200, nil, function()
+    if CONFIG.FAST_RUN then HUB.applyMovementStats() end
+end)
+addToggle(pageAdd, "กระโดดสูง (JumpPower)", "HIGH_JUMP", function() HUB.applyMovementStats() end)
+addStepper(pageAdd, "แรงกระโดด", "JUMP_POWER", 15, 50, 250, nil, function()
+    if CONFIG.HIGH_JUMP then HUB.applyMovementStats() end
+end)
+addToggle(pageAdd, "กระโดดไม่จำกัด (Infinite Jump)", "INF_JUMP")
+addToggle(pageAdd, "ทะลุกำแพง (Noclip)", "NOCLIP", function(on)
+    if not on then HUB.restoreNoclip() end
+end)
+addToggle(pageAdd, "บินมือถือ (Fly — หันกล้อง + ดันจอยเดิน)", "FLY", function(on)
+    if not on then HUB.stopFly() end
+end)
+addStepper(pageAdd, "ความเร็วบิน", "FLY_SPEED", 15, 20, 250)
+addToggle(pageAdd, "กันหลุด AFK 20 นาที", "ANTI_AFK")
+
+selectTab("farm")
+
+-- ============================================================================
+-- [9] ปิดสคริปต์ถาวรและคืนค่าเดิมทั้งหมด
+-- ============================================================================
+HUB.uiCleanup = function()
+    for _, c in ipairs(uiConns) do pcall(function() c:Disconnect() end) end
+    table.clear(uiConns)
+    for i = #HUB.statusListeners, 1, -1 do
+        if HUB.statusListeners[i] == onStatusUpdate then
+            table.remove(HUB.statusListeners, i)
+        end
+    end
+    if gui and gui.Parent then gui:Destroy() end
+end
+
+function HUB.cleanupAll()
+    if not HUB.alive then return end
+    HUB.alive = false
+    for k, v in pairs(CONFIG) do
+        if type(v) == "boolean" then CONFIG[k] = false end
+    end
+    clearESP()
+    HUB.stopFly()
+    HUB.restoreNoclip()
+    HUB.applyMovementStats()
+    for _, c in ipairs(connections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(connections)
+    if type(HUB.uiCleanup) == "function" then
+        pcall(HUB.uiCleanup)
+    end
+    _G.CHOP_EGG_HUB = nil
+end
+
+killBtn.Activated:Connect(HUB.cleanupAll)
+
+_G.CHOP_EGG_HUB = HUB
+HUB.applyMovementStats()
+print("[CHOP HUB v1.0] โหลดสำเร็จ! แตะปุ่ม CHOP HUB สีเขียวเพื่อเปิด/พับเมนู")
