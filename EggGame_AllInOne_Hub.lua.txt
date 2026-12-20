@@ -1,0 +1,2801 @@
+--[[
+=====================================================================
+  EggGame All-in-One Hub (Delta / Luau) — ไฟล์เดียวจบ
+  PlaceId ที่ยืนยันจากเกมจริง: 86473586185495
+
+  ฟีเจอร์:
+   - Main Hub 3 แท็บ: ฟาร์ม / วาร์ป / เสริม (Dark Theme, รองรับ Touch + Mouse)
+   - Status Window แยก ลากได้ 3 การ์ด: ผู้เล่น / ล่าสุด / โซน
+   - Auto Farm: ฟักไข่, เก็บไข่, EquipBest, ตัดต้นไม้ตามโซนที่ Force ถึง,
+     ยืนแท่นฝึก + อัปเกรด, Quest/Index/FreeGift/Daily, ซื้อ Trail, Auto-Sell ปลอดภัย
+   - Warp: CFrame zero-velocity ไปยังจุดที่ยืนยันแล้ว
+   - Addons (ไม่ใช้ Remote): ESP, Noclip, Fast Run, High Jump, Inf Jump, Fly, Float
+   - JSON Auto-Save + Save Now + Reset Save
+   - Cleanup ครบผ่าน getgenv().EggHubCleanup (รันซ้ำไม่ซ้อน)
+
+  วิธีรัน: Execute ไฟล์นี้ใน Delta แล้วกดปุ่ม ⚙ ลอยเพื่อเปิด-ปิด
+=====================================================================
+]]
+
+--============================ SERVICES ============================
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local WS = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local CollectionService = game:GetService("CollectionService")
+local LP = Players.LocalPlayer
+local GENV = (type(getgenv) == "function" and getgenv()) or _G
+
+--============================ CLEANUP PREVIOUS ============================
+if type(GENV.EggHubCleanup) == "function" then
+    pcall(GENV.EggHubCleanup)
+end
+
+--============================ CONFIG (แก้ไขได้ที่ด้านบนนี้) ============================
+local Config = {
+    Farm = {
+        Enabled = false,           -- เปิด/ปิด Auto-Farm ทั้งหมด
+        Mode = "AutoLoop",         -- "AutoLoop" = วิ่งฟาร์มทั้งแมพ | "Stationary" = ยืนแท่นฝึกจุดเดียว
+        TargetName = "",           -- กรองชื่อเป้าหมาย (Fruit/ชื่อต้นไม้/ชื่อไข่) "" = ทั้งหมด
+        TierFilter = "ทั้งหมด",     -- กรอง Tier ขั้นต่ำของไข่ (อ่านลำดับจริงจาก Config.Tiers ของเกม)
+        ReachFactor = 1.0,         -- ตัวคูณ Force ที่ยอมรับได้ (ห้ามเกิน 1.0 = ไม่ไปโซนที่ Force ไม่ถึง)
+        AutoTree = true,           -- ตัดต้นไม้ในโซนที่ Force ไปถึง
+        AutoTrain = true,          -- ยืนแท่นฝึกจุดเดียว + อัปเกรดเมื่อเงินพอ
+        AutoHatch = true,          -- ฟักไข่ที่พร้อม (Ready) ใน Plot ตัวเอง
+        AutoTakeEgg = true,        -- กด Prompt "Take egg" จากตู้ฟัก
+        AutoEquipBest = true,      -- EquipBestPets เป็นระยะ
+        AutoUpgrade = true,        -- อัปเกรด Training / Pen / Incubator เมื่อเงินพอ
+        AutoRewards = true,        -- เก็บ Quest / Index / FreeGift / Daily
+        AutoBuyTrails = false,     -- ซื้อ Trail ถัดไปด้วย Cash เมื่อพอ
+        AutoSell = false,          -- ขาย Pets อัตโนมัติ (เฉพาะใน Backpack/Character เท่านั้น)
+        SellBelowTier = "Rare",    -- ขายเฉพาะ Tier ที่ต่ำกว่านี้
+        ProtectSpecial = true,     -- ป้องกัน Mutated/Special ไม่ให้ถูกขาย
+        MinScaleProtect = 0,       -- ป้องกัน Pets ที่ PetGiant >= ค่านี้ (0 = ปิด)
+        SellInterval = 2.5,        -- วินาทีต่อรอบ Auto-Sell
+        EquipInterval = 8,         -- วินาทีต่อรอบ EquipBest
+        UpgradeInterval = 2.5,     -- วินาทีต่อรอบเช็คอัปเกรด
+        RewardInterval = 4,        -- วินาทีต่อรอบเช็ครางวัล
+        ChopInterval = 0.38,       -- วินาทีต่อการตัด 1 ครั้ง (เกม HitCooldown = 0.35)
+        AntiAFK = true,            -- กัน AFK disconnect
+        SaveAuto = true,           -- บันทึก Config อัตโนมัติ
+    },
+    Warp = {
+        OffsetY = 3.5,             -- ระยะยกตัวเหนือพื้นหลังวาร์ป
+    },
+    Addons = {
+        ESP = false, EspReachableOnly = true,
+        EspShowTrees = true, EspShowEggs = true, EspShowPets = true,
+        EspName = "", EspMaxDistance = 600,
+        Noclip = false, FastRun = false, FastSpeed = 45,
+        HighJump = false, JumpPower = 95, InfJump = false,
+        Fly = false, FlySpeed = 60,
+        Float = false, FloatSpeed = 25,
+    },
+    UI = {
+        AutoSaveInterval = 15,     -- วินาทีต่อการ Auto-Save
+        StatusVisible = false,     -- หน้าต่างสถานะเริ่มต้นปิด
+    },
+}
+
+local function deepCopy(v)
+    if type(v) ~= "table" then return v end
+    local out = {}
+    for k, x in pairs(v) do out[k] = deepCopy(x) end
+    return out
+end
+
+local DEFAULTS = deepCopy(Config)
+
+--============================ RUNTIME TABLES (รวมตัวแปรกันชน local limit) ============================
+local State = {
+    alive = true, gui = nil, statusGui = nil, moveGui = nil,
+    connections = {}, refreshers = {}, warnAt = {},
+    plot = nil, limitedCache = {},
+    espObjs = {}, lastEsp = 0,
+    noclipOrig = {}, noclipOn = false,
+    flyActive = false, floatActive = false, flyPos = nil, floatY = nil,
+    flyOrig = nil, floatOrig = nil, floatPart = nil,
+    upHeld = false, downHeld = false,
+    drag = nil, dragMoved = {},
+    statusTab = "player", statusVisible = false,
+    lastStatus = 0, lastFarmTick = 0, lastSaveTick = 0,
+    lastHatchAttr = nil, lastIndexAttr = nil,
+    ui = {},
+}
+local Stats = {
+    hatched = 0, sold = 0, earned = 0, chops = 0, felled = 0, upgrades = 0,
+    lastDrop = "—", history = {}, started = os.clock(),
+}
+local FarmRt = {
+    nextHatch = 0, nextTake = 0, nextEquip = 0, nextSell = 0,
+    nextUpgrade = 0, nextReward = 0, nextTrail = 0, nextRepick = 0,
+    nextAxe = 0, phase = "Base", tree = nil, treeZone = 0, treeHealth = nil,
+    eggCd = {}, promptCd = {}, signCd = {}, claimedQuest = {}, claimedIndex = {},
+    dailyTried = false, reachCache = {}, lastTpKey = nil,
+}
+local SellRt = { nextAt = 0, lastMsg = "ยังไม่ขาย" }
+local SaveSys = { file = "EggHub_AllInOne_Config.json", autoNext = 0, lastMsg = "ยังไม่บันทึก", ok = true }
+local Move = { origHum = setmetatable({}, { __mode = "k" }) }
+local Conn = {}
+
+local Cfg, TreesMod, SharedCfg, SharedLimited, Remotes
+
+--============================ FORWARD DECLARATIONS ============================
+local refreshUI, cleanupAll, setFly, setFloat, setNoclip, applyFastRun, applyHighJump, clearESP, updateStatus
+
+--============================ UTILITIES / FAULT ISOLATION ============================
+local function warnThrottled(key, msg)
+    local now = os.clock()
+    local last = State.warnAt[key]
+    if last and now - last < 5 then return end
+    State.warnAt[key] = now
+    warn("[EggHub] " .. tostring(msg))
+end
+
+local function addConn(signal, fn)
+    if not signal then return nil end
+    local ok, c = pcall(function() return signal:Connect(fn) end)
+    if ok and c then table.insert(Conn, c); return c end
+    warnThrottled("conn", "connect failed")
+    return nil
+end
+
+local function parseJSON(str, fallback)
+    if type(str) ~= "string" or str == "" then return fallback end
+    local ok, res = pcall(function() return HttpService:JSONDecode(str) end)
+    if ok and type(res) == "table" then return res end
+    return fallback
+end
+
+local function getCash()
+    local ok, val = pcall(function()
+        local w = LP:FindFirstChild("Wallet")
+        local c = w and w:FindFirstChild("Cash")
+        if c and (c:IsA("IntValue") or c:IsA("NumberValue")) then return c.Value end
+        local ls = LP:FindFirstChild("leaderstats")
+        local lc = ls and ls:FindFirstChild("Cash")
+        if lc then
+            local n = tonumber(tostring(lc.Value):match("[%d%.]+"))
+            return n or 0
+        end
+        return 0
+    end)
+    return (ok and type(val) == "number") and val or 0
+end
+
+local function getForce()
+    local ok, v = pcall(function() return LP:GetAttribute("Force") end)
+    return (ok and type(v) == "number") and v or 0
+end
+
+local function getPlot()
+    local ok, res = pcall(function()
+        local pid = LP:GetAttribute("PlotId")
+        local plots = WS:FindFirstChild("Plots")
+        if not plots then return nil end
+        local p = plots:FindFirstChild("Plot" .. tostring(pid))
+        if p then return p end
+        return nil
+    end)
+    if ok and res then return res end
+    if State.plot and State.plot.Parent then return State.plot end
+    return nil
+end
+
+local function getHRP()
+    local ch = LP.Character
+    if not ch then return nil, nil end
+    return ch:FindFirstChild("HumanoidRootPart"), ch:FindFirstChildOfClass("Humanoid"), ch
+end
+
+local function pretty(n)
+    n = tonumber(n) or 0
+    if Cfg then
+        local ok, s = pcall(Cfg.formatNumber, n)
+        if ok and type(s) == "string" then return s end
+    end
+    local abs = math.abs(n)
+    if abs >= 1e33 then return string.format("%.1fe33", n / 1e33) end
+    local units = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+    local idx = 1
+    while abs >= 1000 and idx < #units do n = n / 1000; abs = abs / 1000; idx = idx + 1 end
+    return string.format(idx == 1 and "%d" or "%.2f", n) .. units[idx]
+end
+
+local function prettyCash(n)
+    if Cfg then
+        local ok, s = pcall(Cfg.formatCash, tonumber(n) or 0)
+        if ok and type(s) == "string" then return s end
+    end
+    return "$" .. pretty(n)
+end
+
+local function logEvent(text)
+    Stats.lastDrop = tostring(text)
+    table.insert(Stats.history, 1, "[" .. os.date("%H:%M:%S") .. "] " .. tostring(text))
+    while #Stats.history > 6 do table.remove(Stats.history) end
+end
+
+local function tierList()
+    if Cfg and type(Cfg.Tiers) == "table" then return Cfg.Tiers end
+    return { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret", "Supreme", "Celestial", "Cosmic" }
+end
+
+local function tierRank(name)
+    if not name then return 0 end
+    for i, t in ipairs(tierList()) do
+        if t == name then return i end
+    end
+    return 0
+end
+
+--============================ LOAD GAME MODULES (pcall ทุกตัว) ============================
+local function initModules()
+    local okE, eggGame = pcall(function() return RS:WaitForChild("EggGame", 15) end)
+    if okE and eggGame then
+        Remotes = eggGame:FindFirstChild("Remotes")
+        if not Remotes then warnThrottled("remotes", "ไม่พบ EggGame.Remotes") end
+        local okC, cfg = pcall(function() return require(eggGame:WaitForChild("Config", 10)) end)
+        if okC and type(cfg) == "table" then Cfg = cfg else warnThrottled("cfg", "require Config ไม่สำเร็จ: " .. tostring(cfg)) end
+        local okT, tm = pcall(function() return require(eggGame:WaitForChild("Trees", 10)) end)
+        if okT and type(tm) == "table" then TreesMod = tm else warnThrottled("trees", "require Trees ไม่สำเร็จ: " .. tostring(tm)) end
+    else
+        warnThrottled("egggame", "ไม่พบ ReplicatedStorage.EggGame")
+    end
+    local okS, sc = pcall(function()
+        local shared = RS:WaitForChild("Shared", 10)
+        if not shared then return nil end
+        local ok, m = pcall(require, shared:WaitForChild("Config", 10))
+        return ok and m or nil
+    end)
+    if okS then SharedCfg = sc end
+    local okL, lim = pcall(function()
+        local shared = RS:WaitForChild("Shared", 10)
+        if not shared then return nil end
+        local ok, m = pcall(require, shared:WaitForChild("Limited", 10))
+        return ok and m or nil
+    end)
+    if okL then SharedLimited = lim end
+end
+
+local function getRemote(name)
+    if not Remotes then return nil end
+    local ok, rem = pcall(function() return Remotes:FindFirstChild(name) end)
+    if ok and rem then return rem end
+    return nil
+end
+
+local function safeFire(name, ...)
+    local rem = getRemote(name)
+    if not rem or not rem:IsA("RemoteEvent") then
+        warnThrottled("fire_" .. name, "ไม่พบ RemoteEvent " .. name)
+        return false
+    end
+    local args = { ... }
+    local ok, err = pcall(function() rem:FireServer(unpack(args)) end)
+    if not ok then warnThrottled("fire_" .. name, "FireServer " .. name .. " ล้มเหลว: " .. tostring(err)) end
+    return ok
+end
+
+local function safeInvoke(name, ...)
+    local rem = getRemote(name)
+    if not rem or not rem:IsA("RemoteFunction") then
+        warnThrottled("inv_" .. name, "ไม่พบ RemoteFunction " .. name)
+        return false
+    end
+    local args = { ... }
+    local ok, res = pcall(function() return rem:InvokeServer(unpack(args)) end)
+    if not ok then warnThrottled("inv_" .. name, "InvokeServer " .. name .. " ล้มเหลว: " .. tostring(res)) end
+    return ok, res
+end
+
+local function firePrompt(prompt)
+    if not prompt then return false end
+    if type(fireproximityprompt) ~= "function" then return false end
+    local ok = pcall(fireproximityprompt, prompt)
+    if not ok then warnThrottled("prompt", "fireproximityprompt ล้มเหลว") end
+    return ok
+end
+
+local function isLimitedSpecies(species)
+    if type(species) ~= "string" or species == "" then return false end
+    if State.limitedCache[species] ~= nil then return State.limitedCache[species] end
+    local protected = false
+    if SharedLimited and type(SharedLimited.find) == "function" then
+        local ok, res = pcall(SharedLimited.find, species)
+        if ok then protected = (res ~= nil) else protected = true end
+    end
+    if not protected and SharedCfg and type(SharedCfg.isGiantEggPet) == "function" then
+        local ok, res = pcall(SharedCfg.isGiantEggPet, species)
+        if ok and res then protected = true end
+    end
+    State.limitedCache[species] = protected
+    return protected
+end
+
+initModules()
+
+--============================ TELEPORT (CFrame zero-velocity) ============================
+local function tpTo(pos, lookAt)
+    if typeof(pos) ~= "Vector3" then return false end
+    local hrp = getHRP()
+    if not hrp then return false end
+    local target = pos + Vector3.new(0, Config.Warp.OffsetY, 0)
+    local cf = CFrame.new(target)
+    if lookAt then
+        local flat = Vector3.new(lookAt.X, target.Y, lookAt.Z)
+        if (flat - target).Magnitude > 0.1 then cf = CFrame.lookAt(target, flat) end
+    end
+    local ok = pcall(function()
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.Velocity = Vector3.zero
+        hrp.CFrame = cf
+    end)
+    if ok then
+        if State.flyActive then State.flyPos = target end
+        if State.floatActive then State.floatY = target.Y - 3 end
+    end
+    return ok
+end
+
+--============================ SAVE / LOAD (JSON + getgenv fallback) ============================
+local function copyKnown(dst, src)
+    if type(src) ~= "table" then return end
+    for k, def in pairs(dst) do
+        local val = src[k]
+        if val ~= nil and type(val) == type(def) then
+            if type(def) == "table" then
+                copyKnown(def, val)
+            elseif type(def) == "number" then
+                if val == val and val ~= math.huge and val ~= -math.huge then dst[k] = val end
+            else
+                dst[k] = val
+            end
+        end
+    end
+end
+
+local function saveConfig(silent)
+    local ok, json = pcall(function() return HttpService:JSONEncode(Config) end)
+    if not ok or type(json) ~= "string" then
+        SaveSys.ok = false
+        SaveSys.lastMsg = "บันทึกไม่สำเร็จ (encode)"
+        if not silent then warnThrottled("save", SaveSys.lastMsg) end
+        return false
+    end
+    local wrote = false
+    if type(writefile) == "function" then
+        wrote = pcall(writefile, SaveSys.file, json)
+    end
+    if not wrote then
+        GENV.__EggHubSavedConfig = json
+        wrote = true
+    end
+    SaveSys.ok = true
+    SaveSys.lastMsg = "บันทึกแล้ว " .. os.date("%H:%M:%S")
+    return true
+end
+
+local function loadConfig()
+    local raw
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local okFile, exists = pcall(isfile, SaveSys.file)
+        if okFile and exists then
+            local okRead, data = pcall(readfile, SaveSys.file)
+            if okRead then raw = data end
+        end
+    end
+    if (type(raw) ~= "string" or raw == "") and type(GENV.__EggHubSavedConfig) == "string" then
+        raw = GENV.__EggHubSavedConfig
+    end
+    if type(raw) ~= "string" or raw == "" then return false end
+    local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok or type(data) ~= "table" then return false end
+    copyKnown(Config, data)
+    -- ห้ามเปิด Fly / Float อัตโนมัติจากเซฟเด็ดขาด
+    Config.Addons.Fly = false
+    Config.Addons.Float = false
+    return true
+end
+
+local function resetSave()
+    if type(delfile) == "function" then pcall(delfile, SaveSys.file) end
+    GENV.__EggHubSavedConfig = nil
+    copyKnown(Config, DEFAULTS)
+    Config.Addons.Fly = false
+    Config.Addons.Float = false
+    pcall(setFly, false)
+    pcall(setFloat, false)
+    pcall(setNoclip, false)
+    applyFastRun()
+    applyHighJump()
+    clearESP()
+    SaveSys.lastMsg = "รีเซ็ตค่าเซ็ฟแล้ว"
+    logEvent("รีเซ็ตค่าเซ็ฟเริ่มต้น")
+    refreshUI()
+end
+
+--============================ AUTO-SELL (ปลอดภัย: ไม่อยู่ใน Pen / ไม่ใช่ Limited / ไม่ใช่ Mutated) ============================
+local function getEquippedSet(plot)
+    local set = {}
+    if plot then
+        local pets = plot:FindFirstChild("Pets")
+        if pets then
+            for _, m in ipairs(pets:GetChildren()) do
+                local id = m:GetAttribute("PetId")
+                if type(id) == "string" and id ~= "" then set[id] = true end
+            end
+        end
+    end
+    local pen = parseJSON(LP:GetAttribute("PenPets"), {}) or {}
+    for _, item in ipairs(pen) do
+        if type(item) == "table" and item.Id ~= nil then set[tostring(item.Id)] = true end
+    end
+    return set
+end
+
+local function scanSellable(plot)
+    local equipped = getEquippedSet(plot)
+    local sellBelowRank = tierRank(Config.Farm.SellBelowTier)
+    local ids, seen, total, count = {}, {}, 0, 0
+    if sellBelowRank <= 0 then return ids, total, count end
+    local containers = { LP:FindFirstChildOfClass("Backpack"), LP.Character }
+    for _, cont in ipairs(containers) do
+        if cont then
+            for _, tool in ipairs(cont:GetChildren()) do
+                if tool:IsA("Tool") then
+                    local id = tool:GetAttribute("PetId")
+                    local species = tool:GetAttribute("PetSpecies")
+                    local tier = tool:GetAttribute("PetTier")
+                    if type(id) == "string" and type(species) == "string" and type(tier) == "string"
+                        and not seen[id] and not equipped[id] then
+                        local mutation = tool:GetAttribute("PetMutation")
+                        if type(mutation) ~= "string" then mutation = "Normal" end
+                        local giant = tool:GetAttribute("PetGiant")
+                        if type(giant) ~= "number" then giant = 0 end
+                        local skip = false
+                        -- safety filters
+                        if isLimitedSpecies(species) then skip = true end
+                        if tool:GetAttribute("Locked") == true or tool:GetAttribute("Favorite") == true
+                            or tool:GetAttribute("Favorited") == true or tool:GetAttribute("IsFavorite") == true then
+                            skip = true
+                        end
+                        if Config.Farm.ProtectSpecial and mutation ~= "Normal" then skip = true end
+                        if Config.Farm.MinScaleProtect > 0 and giant >= Config.Farm.MinScaleProtect then skip = true end
+                        local rank = tierRank(tier)
+                        if rank == 0 or rank >= sellBelowRank then skip = true end
+                        if not skip then
+                            local price = 0
+                            if Cfg and type(Cfg.petSellPrice) == "function" then
+                                local okP, p = pcall(Cfg.petSellPrice, tier, mutation, giant, species)
+                                if okP and type(p) == "number" then price = p end
+                            end
+                            seen[id] = true
+                            table.insert(ids, id)
+                            total = total + price
+                            count = count + 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return ids, total, count
+end
+
+local function trySell(manual)
+    local now = os.clock()
+    if not manual and now < SellRt.nextAt then return end
+    if #(SellRt.pending or {}) > 0 then return end
+    SellRt.nextAt = now + math.max(1, Config.Farm.SellInterval)
+    local plot = getPlot()
+    local ids, total, count = scanSellable(plot)
+    if count == 0 then
+        if manual then SellRt.lastMsg = "ไม่มี Pets ที่เข้าเงื่อนไขขาย" end
+        return
+    end
+    while #ids > 50 do table.remove(ids) end
+    local ok = safeFire("SellPets", ids)
+    if ok then
+        Stats.sold = Stats.sold + #ids
+        Stats.earned = Stats.earned + total
+        SellRt.lastMsg = "ขาย " .. tostring(#ids) .. " ตัว ≈ " .. prettyCash(total) .. " (" .. os.date("%H:%M:%S") .. ")"
+        logEvent("ขาย Pets " .. tostring(#ids) .. " ตัว ≈ " .. prettyCash(total))
+    else
+        SellRt.lastMsg = "ส่งคำสั่งขายไม่สำเร็จ"
+    end
+end
+
+--============================ HATCH / TAKE EGG / EQUIP / REWARDS ============================
+local function matchesFilter(nameStr)
+    local filter = Config.Farm.TargetName
+    if filter == nil or filter == "" then return true end
+    if not nameStr then return false end
+    return string.find(string.lower(tostring(nameStr)), string.lower(filter), 1, true) ~= nil
+end
+
+local function getEggFromCfg(index)
+    if not Cfg or type(Cfg.Eggs) ~= "table" then return nil end
+    return Cfg.Eggs[index]
+end
+
+local function tryHatch()
+    local plot = getPlot()
+    if not plot then return end
+    local folder = plot:FindFirstChild("Eggs")
+    if not folder then return end
+    local now = os.clock()
+    for _, egg in ipairs(folder:GetChildren()) do
+        if (egg:IsA("Model") or egg:IsA("BasePart"))
+            and egg:GetAttribute("OwnerUserId") == LP.UserId
+            and egg:GetAttribute("Ready") == true then
+            local cd = FarmRt.eggCd[egg]
+            if not cd or now >= cd then
+                local display = tostring(egg:GetAttribute("DisplayName") or egg.Name)
+                local key = tostring(egg:GetAttribute("Key") or "")
+                local eggCfg = getEggFromCfg(egg:GetAttribute("Index"))
+                local fromTier = eggCfg and eggCfg.From or nil
+                local tierFilter = Config.Farm.TierFilter
+                local passTier = (tierFilter == "ทั้งหมด") or (fromTier ~= nil and tierRank(fromTier) >= tierRank(tierFilter))
+                if (matchesFilter(display) or matchesFilter(key)) and passTier then
+                    local done = false
+                    local eggId = egg:GetAttribute("EggId")
+                    if type(eggId) == "string" then
+                        done = safeFire("HatchEgg", eggId)
+                    end
+                    if not done then
+                        for _, d in ipairs(egg:GetDescendants()) do
+                            if d:IsA("ProximityPrompt") and d.ActionText == "Hatch" and d.Enabled then
+                                done = firePrompt(d)
+                                break
+                            end
+                        end
+                    end
+                    if done then
+                        FarmRt.eggCd[egg] = now + 1.5
+                        Stats.hatched = Stats.hatched + 1
+                        logEvent("ฟักไข่: " .. display .. (fromTier and (" [" .. fromTier .. "]") or ""))
+                    end
+                    return
+                end
+            end
+        end
+    end
+end
+
+local function tryTakeEgg()
+    local plot = getPlot()
+    if not plot then return end
+    local inc = plot:FindFirstChild("Incubators")
+    if not inc then return end
+    local now = os.clock()
+    for _, d in ipairs(inc:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.ActionText == "Take egg" and d.Enabled then
+            local cd = FarmRt.promptCd[d]
+            if not cd or now >= cd then
+                if firePrompt(d) then
+                    FarmRt.promptCd[d] = now + 1.2
+                    logEvent("เก็บไข่จากตู้ฟัก: " .. tostring(d.ObjectText))
+                end
+                return
+            end
+        end
+    end
+end
+
+local function tryEquipBest()
+    safeFire("EquipBestPets")
+end
+
+local function tryRewards()
+    local now = os.clock()
+    -- Free Gift
+    if LP:GetAttribute("FreeGiftClaimed") ~= true then
+        if not FarmRt.freeGiftTry or now >= FarmRt.freeGiftTry then
+            FarmRt.freeGiftTry = now + 30
+            safeFire("FreeGift", "claim")
+        end
+    end
+    -- Daily (ทำครั้งเดียวต่อการรัน)
+    if not FarmRt.dailyTried then
+        FarmRt.dailyTried = true
+        task.spawn(function()
+            local ok = safeInvoke("Daily", "claim")
+            if ok then logEvent("เช็ค Daily Gift แล้ว") end
+        end)
+    end
+    -- Quests
+    local quests = parseJSON(LP:GetAttribute("Quests"), {}) or {}
+    for _, q in ipairs(quests) do
+        if type(q) == "table" and q.done == true and q.id ~= nil and not FarmRt.claimedQuest[q.id] then
+            FarmRt.claimedQuest[q.id] = true
+            if safeFire("ClaimQuest", q.id) then logEvent("เก็บ Quest: " .. tostring(q.id)) end
+        end
+    end
+    -- Index
+    local found = parseJSON(LP:GetAttribute("IndexFound"), {}) or {}
+    local claimed = parseJSON(LP:GetAttribute("IndexClaimed"), {}) or {}
+    local claimedSet = {}
+    for _, k in ipairs(claimed) do claimedSet[k] = true end
+    for _, species in ipairs(found) do
+        if type(species) == "string" and not claimedSet[species] and not FarmRt.claimedIndex[species] then
+            FarmRt.claimedIndex[species] = true
+            if safeFire("ClaimIndex", species) then logEvent("เก็บ Index: " .. species) end
+        end
+    end
+end
+
+local function tryTrails()
+    if not Config.Farm.AutoBuyTrails then return end
+    if not SharedCfg or type(SharedCfg.Trails) ~= "table" then return end
+    local now = os.clock()
+    if now < FarmRt.nextTrail then return end
+    local owned = parseJSON(LP:GetAttribute("Trails"), {}) or {}
+    local ownedSet = {}
+    for _, k in ipairs(owned) do ownedSet[tostring(k)] = true end
+    local cash = getCash()
+    for _, t in ipairs(SharedCfg.Trails) do
+        if type(t) == "table" and type(t.Key) == "string" and type(t.Price) == "number"
+            and not ownedSet[t.Key] and t.Price > 0 and cash >= t.Price then
+            FarmRt.nextTrail = now + 3
+            if safeFire("Trail", "buy", t.Key) then
+                logEvent("ซื้อ Trail: " .. t.Key .. " ราคา " .. prettyCash(t.Price))
+            end
+            return
+        end
+    end
+end
+
+local function tryUpgrades()
+    local plot = getPlot()
+    if not plot then return end
+    local now = os.clock()
+    local cash = getCash()
+    for _, d in ipairs(plot:GetDescendants()) do
+        local kind = d:GetAttribute("Kind")
+        local price = d:GetAttribute("Price")
+        local owner = d:GetAttribute("OwnerUserId")
+        local slot = d:GetAttribute("Slot")
+        local level = d:GetAttribute("Level")
+        local isTrain = (kind == "Training") or d.Name == "TrainingSign"
+        local isPen = (kind == "Pen") or d.Name == "PenSign"
+        local isInc = (not isTrain and not isPen and type(slot) == "number" and type(level) == "number" and type(price) == "number")
+        if (isTrain or isPen or isInc) and owner == LP.UserId and type(price) == "number" and price >= 0 then
+            local cd = FarmRt.signCd[d]
+            if (not cd or now >= cd) and cash >= price then
+                FarmRt.signCd[d] = now + 2.5
+                local prompt = nil
+                for _, p in ipairs(d:GetDescendants()) do
+                    if p:IsA("ProximityPrompt") and (p.ActionText == "Upgrade" or p.ActionText == "Upgrade Pen" or p.ActionText == "Unlock") then
+                        prompt = p; break
+                    end
+                end
+                local done = false
+                if prompt and prompt.Enabled then done = firePrompt(prompt) end
+                if not done then
+                    if isTrain then done = safeFire("TrainUpgrade")
+                    elseif isPen then done = safeFire("UpgradePen")
+                    elseif isInc then done = safeFire("UpgradeIncubator", slot) end
+                end
+                if done then
+                    Stats.upgrades = Stats.upgrades + 1
+                    logEvent("อัปเกรด: " .. d.Name .. " ราคา " .. prettyCash(price))
+                end
+                return
+            end
+        end
+    end
+end
+
+--============================ TREE FARM ============================
+local function getRecommendedForce(zone)
+    if TreesMod and type(TreesMod.recommendedForce) == "function" then
+        local ok, v = pcall(TreesMod.recommendedForce, zone)
+        if ok and type(v) == "number" then return v end
+    end
+    local z = TreesMod and TreesMod.Zones and TreesMod.Zones[zone]
+    if z and type(z.Recommended) == "number" then return z.Recommended end
+    return math.huge
+end
+
+local function zonePassesTier(zone)
+    local filter = Config.Farm.TierFilter
+    if filter == "ทั้งหมด" or filter == "" then return true end
+    local eggCfg = getEggFromCfg(zone)
+    local fromTier = eggCfg and eggCfg.From or nil
+    if not fromTier then return true end
+    return tierRank(fromTier) >= tierRank(filter)
+end
+
+local function getTreePos(model)
+    local ok, p = pcall(function() return model:GetPivot().Position end)
+    if ok and typeof(p) == "Vector3" then return p end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then return d.Position end
+    end
+    return nil
+end
+
+local function findTreeTarget()
+    local zonesFolder = WS:FindFirstChild("Lobby")
+    zonesFolder = zonesFolder and zonesFolder:FindFirstChild("TreeZones")
+    if not zonesFolder then return nil end
+    local maxForce = getForce() * math.clamp(Config.Farm.ReachFactor, 0.1, 1)
+    local hrp = getHRP()
+    local myPos = hrp and hrp.Position or Vector3.zero
+    local best, bestZone, bestZoneParent, bestScore = nil, 0, nil, -math.huge
+    for _, zc in ipairs(zonesFolder:GetChildren()) do
+        local zn = tonumber(string.match(zc.Name, "^Zone(%d+)$") or "")
+        if zn then
+            local rec = getRecommendedForce(zn)
+            if rec <= maxForce and zonePassesTier(zn) then
+                local tfolder = zc:FindFirstChild("Trees")
+                local zinfo = TreesMod and TreesMod.Zones and TreesMod.Zones[zn]
+                if tfolder then
+                    for _, model in ipairs(tfolder:GetChildren()) do
+                        if model:IsA("Model") then
+                            local st = model:GetAttribute("State")
+                            local hp = model:GetAttribute("Health")
+                            local only = model:GetAttribute("OnlyFor")
+                            if (st == nil or st == "Standing") and (hp == nil or hp > 0)
+                                and (only == nil or only == LP.UserId) then
+                                local fruit = tostring(model:GetAttribute("Fruit") or model.Name)
+                                local zname = zinfo and zinfo.Name or ("Zone" .. tostring(zn))
+                                if matchesFilter(fruit) or matchesFilter(model.Name) or matchesFilter(zname) then
+                                    local pos = getTreePos(model)
+                                    local dist = pos and (pos - myPos).Magnitude or 9999
+                                    local score = zn * 1000000 - dist
+                                    if score > bestScore then
+                                        bestScore = score
+                                        best = model
+                                        bestZone = zn
+                                        bestZoneParent = zc
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    if best then return best, bestZone, bestZoneParent end
+    return nil
+end
+
+local function ensureAxe(now)
+    if now < FarmRt.nextAxe then return end
+    FarmRt.nextAxe = now + 1.5
+    local ch = LP.Character
+    if not ch then return end
+    local hum = ch:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    local function isAxe(t)
+        if not t:IsA("Tool") then return false end
+        local okTag, tag = pcall(function() return CollectionService:HasTag(t, "EggGameAxe") end)
+        return (okTag and tag) or t.Name == "Axe"
+    end
+    local held = ch:FindFirstChildOfClass("Tool")
+    if held and isAxe(held) then return end
+    local axe = nil
+    for _, c in ipairs(ch:GetChildren()) do if isAxe(c) then axe = c; break end end
+    if not axe then
+        local bp = LP:FindFirstChildOfClass("Backpack")
+        if bp then
+            for _, c in ipairs(bp:GetChildren()) do if isAxe(c) then axe = c; break end end
+        end
+    end
+    if axe then pcall(function() hum:EquipTool(axe) end) end
+end
+
+local function tryChopTree(now)
+    if now < FarmRt.nextChop then return end
+    local tree = FarmRt.tree
+    if not tree then return end
+    local okAlive, alive = pcall(function()
+        if not tree.Parent then return false end
+        local st = tree:GetAttribute("State")
+        local hp = tree:GetAttribute("Health")
+        return (st == nil or st == "Standing") and (hp == nil or hp > 0)
+    end)
+    if not okAlive or not alive then return end
+    local hrp = getHRP()
+    local tpos = getTreePos(tree)
+    if hrp and tpos then
+        if FarmRt.tpTree ~= tree or (hrp.Position - tpos).Magnitude > 10 then
+            local zp = FarmRt.zoneRef
+            local ground = zp and zp:FindFirstChild("Ground")
+            local topY = 0
+            if ground and ground:IsA("BasePart") then topY = ground.Position.Y + ground.Size.Y / 2 end
+            local origin = (ground and ground:IsA("BasePart")) and ground.Position or Vector3.zero
+            local dir = Vector3.new(origin.X - tpos.X, 0, origin.Z - tpos.Z)
+            if dir.Magnitude < 0.1 then dir = Vector3.new(1, 0, 0) end
+            dir = dir.Unit
+            local spot = Vector3.new(tpos.X + dir.X * 6, topY, tpos.Z + dir.Z * 6)
+            if tpTo(spot, Vector3.new(tpos.X, topY, tpos.Z)) then FarmRt.tpTree = tree end
+        end
+    end
+    ensureAxe(now)
+    FarmRt.nextChop = now + math.max(0.2, Config.Farm.ChopInterval)
+    if safeFire("TreeChop", tree) then
+        Stats.chops = Stats.chops + 1
+    end
+end
+
+local function updateFarm()
+    if not State.alive or not Config.Farm.Enabled then return end
+    local now = os.clock()
+    if now - State.lastFarmTick < 0.12 then return end
+    State.lastFarmTick = now
+    local farm = Config.Farm
+    if not State.plot or not State.plot.Parent then State.plot = getPlot() end
+    if not State.plot then return end
+    if farm.AutoTakeEgg and now >= FarmRt.nextTake then
+        FarmRt.nextTake = now + 0.5
+        pcall(tryTakeEgg)
+    end
+    if farm.AutoHatch and now >= FarmRt.nextHatch then
+        FarmRt.nextHatch = now + 0.35
+        pcall(tryHatch)
+    end
+    if farm.AutoEquipBest and now >= FarmRt.nextEquip then
+        FarmRt.nextEquip = now + math.max(2, farm.EquipInterval)
+        pcall(tryEquipBest)
+    end
+    if farm.AutoSell and now >= FarmRt.nextSell then
+        FarmRt.nextSell = now + math.max(1, farm.SellInterval)
+        pcall(trySell, false)
+    end
+    if farm.AutoRewards and now >= FarmRt.nextReward then
+        FarmRt.nextReward = now + math.max(1, farm.RewardInterval)
+        pcall(tryRewards)
+    end
+    if farm.AutoBuyTrails and now >= FarmRt.nextTrail then
+        pcall(tryTrails)
+    end
+    if farm.AutoUpgrade and now >= FarmRt.nextUpgrade then
+        FarmRt.nextUpgrade = now + math.max(1, farm.UpgradeInterval)
+        pcall(tryUpgrades)
+    end
+    local wantTree = farm.AutoTree and farm.Mode == "AutoLoop"
+    if wantTree then
+        local tree = FarmRt.tree
+        local okay = false
+        if tree then
+            local okA, res = pcall(function()
+                if not tree.Parent then return false end
+                local st = tree:GetAttribute("State")
+                local hp = tree:GetAttribute("Health")
+                return (st == nil or st == "Standing") and (hp == nil or hp > 0)
+            end)
+            okay = okA and res
+        end
+        if not okay then
+            if FarmRt.tree then
+                Stats.felled = Stats.felled + 1
+                logEvent("โค่นต้นไม้: " .. tostring(FarmRt.tree.Name) .. " (Zone " .. tostring(FarmRt.treeZone) .. ")")
+            end
+            FarmRt.tree = nil
+            FarmRt.tpTree = nil
+            if now >= FarmRt.nextRepick then
+                FarmRt.nextRepick = now + 1.5
+                local t, zn, zp = findTreeTarget()
+                if t then
+                    FarmRt.tree, FarmRt.treeZone, FarmRt.zoneRef = t, zn, zp
+                end
+            end
+        end
+        if FarmRt.tree then
+            FarmRt.phase = "Tree"
+            pcall(tryChopTree, now)
+        else
+            if FarmRt.phase ~= "Train" then FarmRt.phase = "Train"; FarmRt.needTpPad = true end
+        end
+    else
+        if FarmRt.phase ~= "Train" then FarmRt.phase = "Train"; FarmRt.needTpPad = true end
+    end
+    if FarmRt.phase == "Train" and farm.AutoTrain then
+        local base = State.plot:FindFirstChild("Base")
+        local training = base and base:FindFirstChild("Training")
+        local pad = training and training:FindFirstChild("TrainingPad")
+        local hrp = getHRP()
+        if pad and pad:IsA("BasePart") and hrp then
+            if FarmRt.needTpPad or (hrp.Position - pad.Position).Magnitude > 22 then
+                if tpTo(pad.Position) then FarmRt.needTpPad = false end
+            end
+        end
+    end
+end
+
+--============================ MOVEMENT ADDONS (Client-side only) ============================
+applyFastRun = function()
+    local hrp, hum = getHRP()
+    if not hum then return end
+    local rec = Move.origHum[hum]
+    if Config.Addons.FastRun then
+        if not rec then rec = {}; Move.origHum[hum] = rec end
+        if rec.ws == nil then rec.ws = hum.WalkSpeed end
+        pcall(function() hum.WalkSpeed = math.max(16, tonumber(Config.Addons.FastSpeed) or 45) end)
+    elseif rec and rec.ws ~= nil then
+        local ws = rec.ws; rec.ws = nil
+        pcall(function() if hum.Parent then hum.WalkSpeed = ws end end)
+    end
+end
+
+applyHighJump = function()
+    local hrp, hum = getHRP()
+    if not hum then return end
+    local rec = Move.origHum[hum]
+    if Config.Addons.HighJump then
+        if not rec then rec = {}; Move.origHum[hum] = rec end
+        if rec.jump == nil then
+            rec.jump = { useJP = hum.UseJumpPower, jp = hum.JumpPower, jh = hum.JumpHeight }
+        end
+        local power = math.max(50, tonumber(Config.Addons.JumpPower) or 95)
+        pcall(function()
+            hum.UseJumpPower = true
+            hum.JumpPower = power
+        end)
+    elseif rec and rec.jump ~= nil then
+        local j = rec.jump; rec.jump = nil
+        pcall(function()
+            if hum.Parent then
+                hum.UseJumpPower = j.useJP
+                hum.JumpPower = j.jp
+                hum.JumpHeight = j.jh
+            end
+        end)
+    end
+end
+
+setNoclip = function(on)
+    Config.Addons.Noclip = on and true or false
+    State.noclipOn = Config.Addons.Noclip
+    if not State.noclipOn then
+        for part, orig in pairs(State.noclipOrig) do
+            pcall(function() if part.Parent then part.CanCollide = orig end end)
+        end
+        table.clear(State.noclipOrig)
+    end
+end
+
+setFly = function(on)
+    if on then
+        if State.floatActive then setFloat(false) end
+        local hrp, hum = getHRP()
+        if not hrp or not hum then
+            Config.Addons.Fly = false
+            return
+        end
+        if not State.flyActive then
+            State.flyOrig = { hum = hum, hrp = hrp, ps = hum.PlatformStand, anch = hrp.Anchored }
+            State.flyActive = true
+            State.flyPos = hrp.Position
+            pcall(function()
+                hum.PlatformStand = true
+                hrp.Anchored = true
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            end)
+        end
+        Config.Addons.Fly = true
+    else
+        Config.Addons.Fly = false
+        if State.flyActive then
+            State.flyActive = false
+            State.flyPos = nil
+            local orig = State.flyOrig
+            State.flyOrig = nil
+            if orig then
+                pcall(function()
+                    if orig.hum and orig.hum.Parent then orig.hum.PlatformStand = orig.ps end
+                    if orig.hrp and orig.hrp.Parent then orig.hrp.Anchored = orig.anch end
+                end)
+            else
+                local hrp, hum = getHRP()
+                if hum then pcall(function() hum.PlatformStand = false end) end
+                if hrp then pcall(function() hrp.Anchored = false end) end
+            end
+        end
+    end
+end
+
+local function makeFloatPlatform(hrp, fy)
+    if State.floatPart then pcall(function() State.floatPart:Destroy() end) end
+    local p = Instance.new("Part")
+    p.Name = "EggHub_FloatPlatform"
+    p.Size = Vector3.new(7, 1, 7)
+    p.Anchored = true
+    p.CanCollide = true
+    p.Transparency = 0.35
+    p.Color = Color3.fromRGB(80, 220, 255)
+    p.Material = Enum.Material.Neon
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.Position = Vector3.new(hrp.Position.X, fy, hrp.Position.Z)
+    p.Parent = WS
+    State.floatPart = p
+end
+
+setFloat = function(on)
+    if on then
+        if State.flyActive then setFly(false) end
+        local hrp, hum = getHRP()
+        if not hrp or not hum then
+            Config.Addons.Float = false
+            return
+        end
+        if not State.floatActive then
+            State.floatOrig = { hum = hum, hrp = hrp, ps = hum.PlatformStand, anch = hrp.Anchored }
+            State.floatActive = true
+            State.floatY = hrp.Position.Y - 3.4
+            pcall(function()
+                hum.PlatformStand = false
+                hrp.Anchored = false
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            end)
+            makeFloatPlatform(hrp, State.floatY)
+        end
+        Config.Addons.Float = true
+    else
+        Config.Addons.Float = false
+        if State.floatActive then
+            State.floatActive = false
+            State.floatY = nil
+            if State.floatPart then pcall(function() State.floatPart:Destroy() end); State.floatPart = nil end
+            local orig = State.floatOrig
+            State.floatOrig = nil
+            if orig then
+                pcall(function()
+                    if orig.hum and orig.hum.Parent then orig.hum.PlatformStand = orig.ps end
+                    if orig.hrp and orig.hrp.Parent then orig.hrp.Anchored = orig.anch end
+                end)
+            end
+        end
+    end
+end
+
+local function updateMovement(dt)
+    -- Noclip
+    if State.alive and State.noclipOn then
+        local ch = LP.Character
+        if ch then
+            for _, d in ipairs(ch:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    if State.noclipOrig[d] == nil then State.noclipOrig[d] = d.CanCollide end
+                    if d.CanCollide then pcall(function() d.CanCollide = false end) end
+                end
+            end
+        end
+    end
+    -- Fly (camera-relative)
+    if State.flyActive then
+        local hrp, hum = getHRP()
+        if hrp and hum then
+            local cam = WS.CurrentCamera
+            local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+            local right = cam and cam.CFrame.RightVector or Vector3.new(1, 0, 0)
+            local move = Vector3.zero
+            if UIS:IsKeyDown(Enum.KeyCode.W) then move = move + look end
+            if UIS:IsKeyDown(Enum.KeyCode.S) then move = move - look end
+            if UIS:IsKeyDown(Enum.KeyCode.D) then move = move + right end
+            if UIS:IsKeyDown(Enum.KeyCode.A) then move = move - right end
+            if UIS:IsKeyDown(Enum.KeyCode.Space) then move = move + Vector3.new(0, 1, 0) end
+            if UIS:IsKeyDown(Enum.KeyCode.LeftControl) then move = move - Vector3.new(0, 1, 0) end
+            local ud = (State.upHeld and 1 or 0) - (State.downHeld and 1 or 0)
+            if ud ~= 0 then move = move + Vector3.new(0, ud, 0) end
+            local pos = State.flyPos or hrp.Position
+            if move.Magnitude > 0.01 then
+                pos = pos + move.Unit * (tonumber(Config.Addons.FlySpeed) or 60) * dt
+            end
+            State.flyPos = pos
+            pcall(function()
+                hum.PlatformStand = true
+                hrp.Anchored = true
+                hrp.CFrame = CFrame.new(pos)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            end)
+        end
+    end
+    -- Float platform
+    if State.floatActive then
+        local hrp, hum = getHRP()
+        if hrp and hum then
+            local fy = State.floatY or (hrp.Position.Y - 3.4)
+            local ud = (State.upHeld and 1 or 0) - (State.downHeld and 1 or 0)
+            if ud ~= 0 then fy = fy + ud * (tonumber(Config.Addons.FloatSpeed) or 25) * dt end
+            State.floatY = fy
+            if not State.floatPart or not State.floatPart.Parent then makeFloatPlatform(hrp, fy) end
+            local p = State.floatPart
+            if p then pcall(function() p.CFrame = CFrame.new(hrp.Position.X, fy, hrp.Position.Z) end) end
+            if ud ~= 0 or hrp.Position.Y < fy + 3.1 then
+                pcall(function()
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.CFrame = CFrame.new(hrp.Position.X, fy + 3.5, hrp.Position.Z)
+                end)
+            end
+        end
+    end
+end
+
+--============================ ESP (Highlight + BillboardGui, Client-side only) ============================
+clearESP = function()
+    for inst, obj in pairs(State.espObjs) do
+        pcall(function() if obj.hl then obj.hl:Destroy() end end)
+        pcall(function() if obj.bb then obj.bb:Destroy() end end)
+    end
+    table.clear(State.espObjs)
+    -- เก็บกวาด Highlight / Billboard ที่อาจค้างอยู่จากรอบก่อนหน้า
+    local ok, desc = pcall(function() return WS:GetDescendants() end)
+    if ok and desc then
+        for _, d in ipairs(desc) do
+            if (d:IsA("Highlight") and d.Name == "EggHub_ESP")
+                or (d:IsA("BillboardGui") and d.Name == "EggHub_ESP_Label") then
+                pcall(function() d:Destroy() end)
+            end
+        end
+    end
+end
+
+local function getBillboardPart(model)
+    local ok, p = pcall(function()
+        if model:IsA("BasePart") then return model end
+        return model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+    end)
+    if ok then return p end
+    return nil
+end
+
+local function updateESP()
+    if not Config.Addons.ESP then
+        if next(State.espObjs) ~= nil then clearESP() end
+        return
+    end
+    local cfg = Config.Addons
+    local force = getForce()
+    local maxForce = force * math.clamp(Config.Farm.ReachFactor, 0.1, 1)
+    local cam = WS.CurrentCamera
+    local camPos = cam and cam.CFrame.Position or Vector3.zero
+    local nameFilter = string.lower(tostring(cfg.EspName or ""))
+    local targets = {}
+    local function addTarget(inst, part, title, zoneStr, value, reachable, color)
+        local hay = string.lower(title .. " " .. zoneStr)
+        if nameFilter ~= "" and not string.find(hay, nameFilter, 1, true) then return end
+        local pos = part and (part:IsA("BasePart") and part.Position or part:GetPivot().Position) or nil
+        if not pos then return end
+        local dist = (pos - camPos).Magnitude
+        if cfg.EspMaxDistance > 0 and dist > cfg.EspMaxDistance then return end
+        if cfg.EspReachableOnly and not reachable then return end
+        targets[inst] = { part = part, title = title, zone = zoneStr, value = value, dist = dist, color = color }
+    end
+    local lobby = WS:FindFirstChild("Lobby")
+    local zonesFolder = lobby and lobby:FindFirstChild("TreeZones")
+    if cfg.EspShowTrees and zonesFolder then
+        for _, zc in ipairs(zonesFolder:GetChildren()) do
+            local zn = tonumber(string.match(zc.Name, "^Zone(%d+)$") or "")
+            if zn then
+                local rec = getRecommendedForce(zn)
+                local reachable = rec <= maxForce
+                local zinfo = TreesMod and TreesMod.Zones and TreesMod.Zones[zn]
+                local tf = zc:FindFirstChild("Trees")
+                if tf then
+                    for _, model in ipairs(tf:GetChildren()) do
+                        if model:IsA("Model") then
+                            local st = model:GetAttribute("State")
+                            local hp = model:GetAttribute("Health")
+                            local only = model:GetAttribute("OnlyFor")
+                            if (st == nil or st == "Standing") and (hp == nil or hp > 0)
+                                and (only == nil or only == LP.UserId) then
+                                local part = getBillboardPart(model)
+                                local fruit = tostring(model:GetAttribute("Fruit") or model.Name)
+                                local mut = tostring(model:GetAttribute("Mutation") or "Normal")
+                                local giant = model:GetAttribute("Giant")
+                                local val = "HP " .. tostring(hp or "?") .. "/" .. tostring(model:GetAttribute("MaxHealth") or "?")
+                                if mut ~= "Normal" then val = val .. " • " .. mut end
+                                if type(giant) == "number" and giant > 0 then val = val .. " • G" .. tostring(giant) end
+                                addTarget(model, part, fruit .. " Tree", "Zone " .. tostring(zn) .. (zinfo and (" " .. tostring(zinfo.Name)) or ""),
+                                    val, reachable, reachable and Color3.fromRGB(90, 235, 120) or Color3.fromRGB(150, 150, 150))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    local plot = State.plot or getPlot()
+    if plot then
+        if cfg.EspShowEggs then
+            local eggs = plot:FindFirstChild("Eggs")
+            if eggs then
+                for _, egg in ipairs(eggs:GetChildren()) do
+                    if egg:IsA("Model") or egg:IsA("BasePart") then
+                        if egg:GetAttribute("OwnerUserId") == LP.UserId then
+                            local part = getBillboardPart(egg)
+                            local ready = egg:GetAttribute("Ready") == true
+                            local prog = tonumber(egg:GetAttribute("Progress")) or 0
+                            local val = ready and "พร้อมฟัก" or ("กำลังฟัก " .. tostring(math.floor(prog * 100)) .. "%")
+                            addTarget(egg, part, tostring(egg:GetAttribute("DisplayName") or egg.Name),
+                                tostring(egg:GetAttribute("Zone") or "Egg"), val, true,
+                                ready and Color3.fromRGB(255, 205, 50) or Color3.fromRGB(120, 180, 255))
+                        end
+                    end
+                end
+            end
+        end
+        if cfg.EspShowPets then
+            local pets = plot:FindFirstChild("Pets")
+            if pets then
+                for _, pet in ipairs(pets:GetChildren()) do
+                    if pet:IsA("Model") and pet:GetAttribute("OwnerUserId") == LP.UserId then
+                        local part = getBillboardPart(pet)
+                        local val = "Income " .. pretty(tonumber(pet:GetAttribute("Income")) or 0) ..
+                            " • " .. tostring(pet:GetAttribute("Tier") or "?") ..
+                            " • " .. tostring(pet:GetAttribute("Mutation") or "Normal")
+                        addTarget(pet, part, tostring(pet:GetAttribute("Species") or pet.Name),
+                            "กรงของฉัน", val, true, Color3.fromRGB(110, 220, 255))
+                    end
+                end
+            end
+        end
+    end
+    -- create / update
+    for inst, info in pairs(targets) do
+        local obj = State.espObjs[inst]
+        if not obj then
+            local hl = Instance.new("Highlight")
+            hl.Name = "EggHub_ESP"
+            hl.Adornee = inst
+            hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            hl.FillTransparency = 0.72
+            hl.LineThickness = 2
+            local bb = Instance.new("BillboardGui")
+            bb.Name = "EggHub_ESP_Label"
+            bb.Adornee = info.part
+            bb.Size = UDim2.fromOffset(190, 44)
+            bb.StudsOffset = Vector3.new(0, 4, 0)
+            bb.AlwaysOnTop = true
+            bb.MaxDistance = tonumber(cfg.EspMaxDistance) or 600
+            local label = Instance.new("TextLabel")
+            label.Name = "Text"
+            label.Size = UDim2.fromScale(1, 1)
+            label.BackgroundTransparency = 1
+            label.Font = Enum.Font.GothamBold
+            label.TextSize = 12
+            label.TextWrapped = true
+            label.TextColor3 = Color3.new(1, 1, 1)
+            label.TextStrokeTransparency = 0.25
+            label.TextStrokeColor3 = Color3.new(0, 0, 0)
+            label.Parent = bb
+            bb.Parent = info.part
+            hl.Parent = inst
+            obj = { hl = hl, bb = bb, label = label }
+            State.espObjs[inst] = obj
+        end
+        pcall(function()
+            obj.hl.FillColor = info.color
+            obj.hl.OutlineColor = info.color
+            obj.label.Text = info.title .. "\n" .. info.zone .. " • " .. info.value .. " • " .. string.format("%dm", math.floor(info.dist))
+            obj.bb.MaxDistance = tonumber(cfg.EspMaxDistance) or 600
+        end)
+    end
+    for inst, obj in pairs(State.espObjs) do
+        if not targets[inst] then
+            pcall(function() if obj.hl then obj.hl:Destroy() end end)
+            pcall(function() if obj.bb then obj.bb:Destroy() end end)
+            State.espObjs[inst] = nil
+        end
+    end
+end
+
+--============================ UI THEME / HELPERS ============================
+local THEME = {
+    bg = Color3.fromRGB(17, 18, 26),
+    panel = Color3.fromRGB(26, 28, 39),
+    card = Color3.fromRGB(34, 37, 52),
+    input = Color3.fromRGB(21, 23, 33),
+    btn = Color3.fromRGB(48, 53, 74),
+    btnHi = Color3.fromRGB(62, 110, 150),
+    accent = Color3.fromRGB(92, 200, 255),
+    accent2 = Color3.fromRGB(110, 235, 170),
+    danger = Color3.fromRGB(235, 86, 98),
+    warn = Color3.fromRGB(255, 200, 80),
+    text = Color3.fromRGB(240, 244, 250),
+    dim = Color3.fromRGB(158, 168, 188),
+    stroke = Color3.fromRGB(72, 82, 112),
+    off = Color3.fromRGB(58, 62, 80),
+    on = Color3.fromRGB(38, 150, 108),
+    locked = Color3.fromRGB(40, 43, 56),
+}
+
+local UI = {}
+function UI.order(obj)
+    State.ui.order = (State.ui.order or 0) + 1
+    obj.LayoutOrder = State.ui.order
+    return obj
+end
+
+function UI.corner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or 10)
+    c.Parent = parent
+    return c
+end
+
+function UI.stroke(parent, color, thickness, trans)
+    local s = Instance.new("UIStroke")
+    s.Color = color or THEME.stroke
+    s.Thickness = thickness or 1
+    s.Transparency = trans or 0.3
+    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    s.Parent = parent
+    return s
+end
+
+function UI.pad(parent, top, bottom, left, right)
+    local p = Instance.new("UIPadding")
+    p.PaddingTop = UDim.new(0, top or 0)
+    p.PaddingBottom = UDim.new(0, bottom or 0)
+    p.PaddingLeft = UDim.new(0, left or 0)
+    p.PaddingRight = UDim.new(0, right or 0)
+    p.Parent = parent
+    return p
+end
+
+function UI.label(parent, text, size, color, bold, wrapped, align, trans)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Text = tostring(text or "")
+    l.TextSize = size or 15
+    l.TextColor3 = color or THEME.text
+    l.Font = bold and Enum.Font.GothamBold or Enum.Font.Gotham
+    l.TextXAlignment = align or Enum.TextXAlignment.Left
+    l.TextYAlignment = Enum.TextYAlignment.Center
+    l.TextWrapped = wrapped and true or false
+    l.TextTransparency = trans or 0
+    l.RichText = false
+    l.Size = UDim2.new(1, 0, 0, (size or 15) + 10)
+    l.Parent = parent
+    return l
+end
+
+function UI.button(parent, text, bg, onClick, height)
+    local b = Instance.new("TextButton")
+    b.AutoButtonColor = true
+    b.BackgroundColor3 = bg or THEME.btn
+    b.BorderSizePixel = 0
+    b.TextColor3 = THEME.text
+    b.Font = Enum.Font.GothamBold
+    b.TextSize = 14
+    b.TextWrapped = true
+    b.Text = tostring(text or "")
+    b.Size = UDim2.new(1, 0, 0, height or 34)
+    UI.corner(b, 8)
+    b.Parent = parent
+    if type(onClick) == "function" then
+        addConn(b.Activated, function()
+            if not State.alive then return end
+            local ok, err = pcall(onClick)
+            if not ok then warnThrottled("ui_click", "UI click error: " .. tostring(err)) end
+        end)
+    end
+    return b
+end
+
+function UI.row(parent, height, transparent)
+    local f = Instance.new("Frame")
+    f.BackgroundTransparency = transparent == false and 0 or 1
+    if transparent == false then
+        f.BackgroundColor3 = THEME.card
+        UI.corner(f, 8)
+    end
+    f.BorderSizePixel = 0
+    f.Size = UDim2.new(1, 0, 0, height or 40)
+    f.Parent = parent
+    return f
+end
+
+function UI.section(page, title)
+    local f = Instance.new("Frame")
+    f.Name = "Section_" .. tostring(title)
+    f.BackgroundColor3 = THEME.panel
+    f.BorderSizePixel = 0
+    f.Size = UDim2.new(1, -8, 0, 0)
+    f.AutomaticSize = Enum.AutomaticSize.Y
+    f.Parent = page
+    UI.corner(f, 10)
+    UI.stroke(f, THEME.stroke, 1, 0.5)
+    UI.order(f)
+    UI.pad(f, 10, 10, 12, 12)
+    local lay = Instance.new("UIListLayout")
+    lay.FillDirection = Enum.FillDirection.Vertical
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.HorizontalAlignment = Enum.HorizontalAlignment.Left
+    lay.Padding = UDim.new(0, 7)
+    lay.Parent = f
+    local head = UI.label(f, title, 16, THEME.accent, true)
+    head.Size = UDim2.new(1, 0, 0, 24)
+    UI.order(head)
+    return f
+end
+
+function UI.tabPage(parent, name)
+    local page = Instance.new("ScrollingFrame")
+    page.Name = name
+    page.BackgroundTransparency = 1
+    page.BorderSizePixel = 0
+    page.Size = UDim2.new(1, 0, 1, 0)
+    page.Position = UDim2.new(0, 0, 0, 0)
+    page.Visible = false
+    page.Active = true
+    page.ScrollingDirection = Enum.ScrollingDirection.Y
+    page.ScrollingEnabled = true
+    page.ElasticBehavior = Enum.ElasticBehavior.Never
+    page.ScrollBarThickness = 4
+    page.ScrollBarImageColor3 = THEME.accent
+    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    page.CanvasSize = UDim2.new(0, 0, 0, 0)
+    page.Parent = parent
+    UI.pad(page, 10, 14, 8, 10)
+    local lay = Instance.new("UIListLayout")
+    lay.FillDirection = Enum.FillDirection.Vertical
+    lay.SortOrder = Enum.SortOrder.LayoutOrder
+    lay.HorizontalAlignment = Enum.HorizontalAlignment.Left
+    lay.Padding = UDim.new(0, 10)
+    lay.Parent = page
+    return page
+end
+
+function UI.toggle(parent, text, getFn, setFn)
+    local row = UI.row(parent, 42, false)
+    UI.order(row)
+    UI.pad(row, 0, 0, 12, 10)
+    local lbl = UI.label(row, text, 14, THEME.text, false, false)
+    lbl.Size = UDim2.new(1, -92, 1, 0)
+    local btn = Instance.new("TextButton")
+    btn.BackgroundColor3 = THEME.off
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = true
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.TextColor3 = THEME.dim
+    btn.Size = UDim2.new(0, 76, 0, 30)
+    btn.AnchorPoint = Vector2.new(1, 0.5)
+    btn.Position = UDim2.new(1, 0, 0.5, 0)
+    btn.Parent = row
+    UI.corner(btn, 8)
+    UI.stroke(btn, THEME.stroke, 1, 0.55)
+    local function refresh()
+        local on = getFn() == true
+        btn.Text = on and "เปิด" or "ปิด"
+        btn.BackgroundColor3 = on and THEME.on or THEME.off
+        btn.TextColor3 = on and Color3.new(1, 1, 1) or THEME.dim
+    end
+    addConn(btn.Activated, function()
+        if not State.alive then return end
+        local ok, err = pcall(setFn, not (getFn() == true))
+        if not ok then warnThrottled("ui_toggle", "toggle error: " .. tostring(err)) end
+        refresh()
+        if refreshUI then pcall(refreshUI) end
+    end)
+    table.insert(State.refreshers, refresh)
+    refresh()
+    return btn
+end
+
+function UI.cycle(parent, text, values, getFn, setFn, fmt)
+    local row = UI.row(parent, 40, false)
+    UI.order(row)
+    UI.pad(row, 0, 0, 12, 10)
+    local lbl = UI.label(row, text, 14, THEME.text, false, false)
+    lbl.Size = UDim2.new(0.42, -6, 1, 0)
+    local btn = Instance.new("TextButton")
+    btn.BackgroundColor3 = THEME.btn
+    btn.BorderSizePixel = 0
+    btn.AutoButtonColor = true
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 13
+    btn.TextColor3 = THEME.text
+    btn.TextWrapped = true
+    btn.Size = UDim2.new(0.58, 0, 0, 30)
+    btn.AnchorPoint = Vector2.new(1, 0.5)
+    btn.Position = UDim2.new(1, 0, 0.5, 0)
+    btn.Parent = row
+    UI.corner(btn, 8)
+    UI.stroke(btn, THEME.stroke, 1, 0.55)
+    local function refresh()
+        local cur = getFn()
+        local show = fmt and fmt(cur) or tostring(cur)
+        btn.Text = tostring(show)
+    end
+    addConn(btn.Activated, function()
+        if not State.alive then return end
+        local cur = getFn()
+        local idx = 0
+        for i, v in ipairs(values) do
+            if v == cur then idx = i; break end
+        end
+        local nxt = values[(idx % #values) + 1]
+        local ok, err = pcall(setFn, nxt)
+        if not ok then warnThrottled("ui_cycle", "cycle error: " .. tostring(err)) end
+        refresh()
+        if refreshUI then pcall(refreshUI) end
+    end)
+    table.insert(State.refreshers, refresh)
+    refresh()
+    return btn
+end
+
+function UI.textbox(parent, placeholder, getFn, setFn)
+    local row = UI.row(parent, 42, false)
+    UI.order(row)
+    UI.pad(row, 4, 4, 8, 8)
+    local box = Instance.new("TextBox")
+    box.BackgroundColor3 = THEME.input
+    box.BorderSizePixel = 0
+    box.ClearTextOnFocus = false
+    box.Font = Enum.Font.Gotham
+    box.TextSize = 14
+    box.TextColor3 = THEME.text
+    box.PlaceholderColor3 = THEME.dim
+    box.PlaceholderText = placeholder
+    box.Text = tostring(getFn() or "")
+    box.TextXAlignment = Enum.TextXAlignment.Left
+    box.TextTruncate = Enum.TextTruncate.AtEnd
+    box.Size = UDim2.new(1, 0, 1, 0)
+    box.Parent = row
+    UI.corner(box, 8)
+    UI.pad(box, 0, 0, 10, 10)
+    UI.stroke(box, THEME.stroke, 1, 0.55)
+    local function commit()
+        local ok, err = pcall(setFn, box.Text)
+        if not ok then warnThrottled("ui_text", "text error: " .. tostring(err)) end
+        if refreshUI then pcall(refreshUI) end
+    end
+    addConn(box.FocusLost, commit)
+    table.insert(State.refreshers, function()
+        if not box:IsFocused() then
+            local t = tostring(getFn() or "")
+            if box.Text ~= t then box.Text = t end
+        end
+    end)
+    return box
+end
+
+function UI.grid(parent, cols, height, entries)
+    local made = {}
+    local row, count = nil, 0
+    local width = UDim2.new(1 / cols, -((cols - 1) * 8) / cols, 1, 0)
+    for i, e in ipairs(entries) do
+        if (i - 1) % cols == 0 then
+            row = Instance.new("Frame")
+            row.BackgroundTransparency = 1
+            row.BorderSizePixel = 0
+            row.Size = UDim2.new(1, 0, 0, height)
+            row.Parent = parent
+            UI.order(row)
+            local lay = Instance.new("UIListLayout")
+            lay.FillDirection = Enum.FillDirection.Horizontal
+            lay.SortOrder = Enum.SortOrder.LayoutOrder
+            lay.Padding = UDim.new(0, 8)
+            lay.Parent = row
+            count = 0
+        end
+        count = count + 1
+        local b = UI.button(row, e.text, e.color or THEME.btn, e.onClick, height)
+        b.Size = width
+        b.TextSize = e.textSize or 13
+        b.LayoutOrder = count
+        table.insert(made, b)
+    end
+    return made
+end
+
+function UI.makeDrag(handle, target, onClick)
+    local drag = nil
+    local moved = false
+    addConn(handle.InputBegan, function(input)
+        local t = input.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+            moved = false
+            drag = { input = input, start = input.Position, base = target.Position }
+            State.drag = drag
+        end
+    end)
+    addConn(UIS.InputChanged, function(input)
+        if drag and drag.input == input then
+            local d = input.Position - drag.start
+            if math.abs(d.X) > 4 or math.abs(d.Y) > 4 then moved = true end
+            if moved then
+                target.Position = UDim2.new(
+                    drag.base.X.Scale, drag.base.X.Offset + d.X,
+                    drag.base.Y.Scale, drag.base.Y.Offset + d.Y
+                )
+            end
+        end
+    end)
+    addConn(UIS.InputEnded, function(input)
+        if drag and drag.input == input then
+            drag = nil
+            State.drag = nil
+        end
+    end)
+    if handle:IsA("GuiButton") and type(onClick) == "function" then
+        addConn(handle.Activated, function()
+            if not State.alive then return end
+            if moved then moved = false; return end
+            local ok, err = pcall(onClick)
+            if not ok then warnThrottled("ui_dragclick", "click error: " .. tostring(err)) end
+        end)
+    end
+end
+
+function UI.scale(frame, baseW, baseH, minScale)
+    local sc = Instance.new("UIScale")
+    sc.Parent = frame
+    local cam = WS.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local s = math.min((vp.X - 20) / baseW, (vp.Y - 24) / baseH)
+    s = math.clamp(s, minScale or 0.55, 1)
+    sc.Scale = s
+    return sc
+end
+
+--============================ WARP DATA / RESOLVE ============================
+local WARPS = {
+    {
+        title = "ฐานของฉัน (Plot ปัจจุบัน)",
+        cols = 2,
+        items = {
+            { name = "แท่นฝึก / ฐาน", kind = "plot", key = "TrainingPad" },
+            { name = "ตู้ฟัก 1", kind = "plot", key = "Incubator1" },
+            { name = "ตู้ฟัก 2", kind = "plot", key = "Incubator2" },
+            { name = "ตู้ฟัก 3", kind = "plot", key = "Incubator3" },
+            { name = "ตู้ฟัก 4", kind = "plot", key = "Incubator4" },
+        },
+    },
+    {
+        title = "ร้านค้า / บริการ (Lobby)",
+        cols = 2,
+        items = {
+            { name = "SellShop • ขาย Pets", path = { "Lobby", "SellShop" }, pos = Vector3.new(-79.75, 9.66, -18.13) },
+            { name = "AxeShop • ร้านขวาน", path = { "Lobby", "AxeShop" }, pos = Vector3.new(33.99, 0, -25.5) },
+            { name = "MountShop • ร้านพาหนะ", path = { "Lobby", "MountShop" }, pos = Vector3.new(25.1, 8.51, 22.32) },
+            { name = "MarketShop • ตลาด", path = { "Lobby", "MarketShop" }, pos = Vector3.new(-158, 0, 0) },
+            { name = "TrailStall • ร้าน Trail", path = { "Lobby", "TrailStall" }, pos = Vector3.new(-79.99, 9.85, 18) },
+            { name = "ChristmasShop • ร้านคริสต์มาส", path = { "Lobby", "ChristmasShop" }, pos = Vector3.new(-116.5, 0, 0) },
+        },
+    },
+    {
+        title = "จุดสำคัญ / NPC / อีเวนต์",
+        cols = 2,
+        items = {
+            { name = "FreeGiftChest • กล่องของขวัญ", path = { "Lobby", "FreeGiftChest" }, pos = Vector3.new(67, 0.035, -22) },
+            { name = "PrimalAltar • แท่น Primal", path = { "Lobby", "PrimalAltar" }, pos = Vector3.new(-158, 0, 67.17) },
+            { name = "GiantTree • ต้นไม้ยักษ์", kind = "giant" },
+            { name = "HolidayWheel • วงล้อ", path = { "Lobby", "HolidayWheel" }, pos = Vector3.new(75, 16, -69) },
+            { name = "HolidaySpin • สปิน", path = { "Lobby", "HolidaySpin" }, pos = Vector3.new(63, 0, -59) },
+            { name = "HolidayGoblin • NPC โกบลิน", path = { "Lobby", "HolidayGoblin" }, pos = Vector3.new(71, 1, 67) },
+            { name = "ForestCurtain • ม่านป่า", path = { "Lobby", "ForestCurtain" }, pos = Vector3.new(88, 28, 0) },
+        },
+    },
+}
+
+local function findFirstBasePart(root)
+    if not root then return nil end
+    local ok, res = pcall(function()
+        if root:IsA("BasePart") then return root end
+        if root.PrimaryPart then return root.PrimaryPart end
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("BasePart") then return d end
+        end
+        return nil
+    end)
+    return (ok and res) or nil
+end
+
+local function resolveWarpPos(item)
+    if item.kind == "plot" then
+        local plot = getPlot()
+        if not plot then return nil end
+        if item.key == "TrainingPad" then
+            local base = plot:FindFirstChild("Base")
+            local tr = base and base:FindFirstChild("Training")
+            local pad = tr and tr:FindFirstChild("TrainingPad")
+            if pad and pad:IsA("BasePart") then return pad.Position end
+            return nil
+        end
+        local inc = plot:FindFirstChild("Incubators")
+        local m = inc and inc:FindFirstChild(item.key)
+        local p = findFirstBasePart(m)
+        return p and p.Position or nil
+    elseif item.kind == "giant" then
+        local ok, sg = pcall(function()
+            local shared = RS:FindFirstChild("Shared")
+            local mod = shared and shared:FindFirstChild("GiantTree")
+            if mod then return require(mod) end
+            return nil
+        end)
+        if ok and type(sg) == "table" and typeof(sg.Center) == "Vector3" then return sg.Center end
+        return Vector3.new(-47.32, 0, 0)
+    elseif item.kind == "zone" then
+        local lobby = WS:FindFirstChild("Lobby")
+        local zf = lobby and lobby:FindFirstChild("TreeZones")
+        local zc = zf and zf:FindFirstChild("Zone" .. tostring(item.zone))
+        if not zc then return nil end
+        local ground = zc:FindFirstChild("Ground")
+        if ground and ground:IsA("BasePart") then
+            return ground.Position + Vector3.new(0, ground.Size.Y * 0.5, 0)
+        end
+        local trees = zc:FindFirstChild("Trees")
+        local p = findFirstBasePart(trees)
+        return p and p.Position or nil
+    end
+    local cur = WS
+    for _, name in ipairs(item.path or {}) do
+        cur = cur and cur:FindFirstChild(name)
+        if not cur then break end
+    end
+    local part = findFirstBasePart(cur)
+    if part then return part.Position end
+    return item.pos
+end
+
+local function warpToItem(item, displayName)
+    local pos = resolveWarpPos(item)
+    if pos and tpTo(pos) then
+        logEvent("วาร์ป: " .. tostring(displayName))
+    else
+        logEvent("ไม่พบจุดวาร์ป: " .. tostring(displayName))
+    end
+    if refreshUI then pcall(refreshUI) end
+end
+
+--============================ BUILD FARM TAB ============================
+local function buildFarmTab(page)
+    local sMain = UI.section(page, "หลัก")
+    UI.toggle(sMain, "เปิด Auto-Farm (master)", function() return Config.Farm.Enabled end, function(v)
+        Config.Farm.Enabled = v
+        if v then
+            FarmRt.nextHatch, FarmRt.nextTake, FarmRt.nextEquip = 0, 0, 0
+            FarmRt.nextSell, FarmRt.nextUpgrade, FarmRt.nextReward = 0, 0, 0
+            FarmRt.nextTrail, FarmRt.nextRepick, FarmRt.nextAxe = 0, 0, 0
+            FarmRt.phase = "Base"
+            FarmRt.needTpPad = true
+            if not State.plot or not State.plot.Parent then State.plot = getPlot() end
+        end
+    end)
+    UI.cycle(sMain, "โหมดฟาร์ม", { "AutoLoop", "Stationary" },
+        function() return Config.Farm.Mode end,
+        function(v) Config.Farm.Mode = v; FarmRt.tree = nil; FarmRt.tpTree = nil; FarmRt.needTpPad = true; FarmRt.phase = "Base" end,
+        function(v) return v == "Stationary" and "ยืนแท่นฝึก (Stationary)" or "วนแมพ (AutoLoop)" end)
+    UI.cycle(sMain, "ตัวคูณ Reach (ไม่เกิน 1.0)", { 0.5, 0.75, 0.9, 1.0 },
+        function() return Config.Farm.ReachFactor end,
+        function(v) Config.Farm.ReachFactor = v end,
+        function(v) return string.format("x%.2f", tonumber(v) or 1) end)
+    local infoMain = UI.label(sMain, "", 13, THEME.dim, false, true)
+    infoMain.Size = UDim2.new(1, 0, 0, 0)
+    infoMain.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(infoMain)
+    table.insert(State.refreshers, function()
+        local force = getForce()
+        local reach = force * math.clamp(Config.Farm.ReachFactor, 0.1, 1)
+        local bestZone = 0
+        for z = 1, 28 do
+            local rec = getRecommendedForce(z)
+            if rec <= reach and z > bestZone then bestZone = z end
+        end
+        local treeTxt = "ไม่มี"
+        if FarmRt.tree and FarmRt.tree.Parent then
+            treeTxt = tostring(FarmRt.tree:GetAttribute("Fruit") or FarmRt.tree.Name) ..
+                " (Z" .. tostring(FarmRt.treeZone) .. ", HP " .. tostring(FarmRt.tree:GetAttribute("Health") or "?") .. ")"
+        end
+        infoMain.Text = "Force: " .. pretty(force) .. " • โซนที่ไปถึงสูงสุด: " ..
+            (bestZone > 0 and ("Z" .. bestZone) or "ไม่มี") ..
+            "\nเฟส: " .. tostring(FarmRt.phase) .. " • เป้าหมาย: " .. treeTxt
+    end)
+
+    local sTarget = UI.section(page, "เป้าหมาย & ตัวกรอง")
+    UI.textbox(sTarget, "กรองชื่อผลไม้ / ต้นไม้ / ไข่ (เว้นว่าง = ทั้งหมด)",
+        function() return Config.Farm.TargetName end,
+        function(v) Config.Farm.TargetName = tostring(v or "") end)
+    local tierValues = { "ทั้งหมด" }
+    for _, t in ipairs(tierList()) do table.insert(tierValues, t) end
+    UI.cycle(sTarget, "Tier ขั้นต่ำของไข่ (ตามลำดับเกม)", tierValues,
+        function() return Config.Farm.TierFilter end,
+        function(v) Config.Farm.TierFilter = v end,
+        function(v) return tostring(v) end)
+    local tierNote = UI.label(sTarget, "ลำดับ Tier จริงจาก EggGame.Config.Tiers: " .. table.concat(tierList(), " < "), 12, THEME.dim, false, true)
+    tierNote.Size = UDim2.new(1, 0, 0, 0)
+    tierNote.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(tierNote)
+
+    local sOpt = UI.section(page, "ตัวเลือกฟาร์ม (ใช้ Remote ที่ยืนยันแล้ว)")
+    local optList = {
+        { "AutoTree • ตัดต้นไม้โซนที่ Force ถึง", "AutoTree" },
+        { "AutoTrain • ยืนแท่นฝึก / อัปเกรด", "AutoTrain" },
+        { "AutoHatch • ฟักไข่ที่พร้อมใน Plot ตัวเอง", "AutoHatch" },
+        { "AutoTakeEgg • เก็บไข่จากตู้ฟัก", "AutoTakeEgg" },
+        { "AutoEquipBest • จัดทีมดีที่สุดเป็นระยะ", "AutoEquipBest" },
+        { "AutoUpgrade • Training / Pen / Incubator", "AutoUpgrade" },
+        { "AutoRewards • Quest / Index / FreeGift / Daily", "AutoRewards" },
+        { "AutoBuyTrails • ซื้อ Trail ถัดไปด้วย Cash", "AutoBuyTrails" },
+        { "Anti-AFK • กันหลุดเมื่อไม่ขยับ", "AntiAFK" },
+    }
+    for _, o in ipairs(optList) do
+        local key = o[2]
+        UI.toggle(sOpt, o[1],
+            function() return Config.Farm[key] end,
+            function(v) Config.Farm[key] = v end)
+    end
+
+    local sSell = UI.section(page, "Auto-Sell (ปลอดภัย)")
+    UI.toggle(sSell, "เปิด Auto-Sell เฉพาะ Pets ใน Backpack", function() return Config.Farm.AutoSell end, function(v) Config.Farm.AutoSell = v end)
+    UI.cycle(sSell, "ขายเฉพาะ Tier ที่ต่ำกว่า", tierList(),
+        function() return Config.Farm.SellBelowTier end,
+        function(v) Config.Farm.SellBelowTier = v end,
+        function(v) return tostring(v) end)
+    UI.toggle(sSell, "ป้องกัน Mutated / Special", function() return Config.Farm.ProtectSpecial end, function(v) Config.Farm.ProtectSpecial = v end)
+    UI.cycle(sSell, "ป้องกัน Giant / Scale ขั้นต่ำ", { 0, 10, 25, 50, 75, 100, 150, 250, 500, 1000 },
+        function() return Config.Farm.MinScaleProtect end,
+        function(v) Config.Farm.MinScaleProtect = v end,
+        function(v) return tonumber(v) == 0 and "ปิด" or ("≥ " .. tostring(v)) end)
+    local sellInfo = UI.label(sSell, "", 12, THEME.dim, false, true)
+    sellInfo.Size = UDim2.new(1, 0, 0, 0)
+    sellInfo.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(sellInfo)
+    local sellRow = Instance.new("Frame")
+    sellRow.BackgroundTransparency = 1
+    sellRow.Size = UDim2.new(1, 0, 0, 34)
+    sellRow.Parent = sSell
+    UI.order(sellRow)
+    local manualSell = UI.button(sellRow, "ขายตามเงื่อนไขตอนนี้", THEME.btn, function()
+        pcall(trySell, true)
+        if refreshUI then pcall(refreshUI) end
+    end, 34)
+    manualSell.Size = UDim2.new(1, 0, 1, 0)
+
+    local sSave = UI.section(page, "บันทึกค่า (JSON Auto-Save)")
+    UI.toggle(sSave, "Auto-Save ค่า Config อัตโนมัติ", function() return Config.Farm.SaveAuto end, function(v) Config.Farm.SaveAuto = v end)
+    local saveRow = Instance.new("Frame")
+    saveRow.BackgroundTransparency = 1
+    saveRow.Size = UDim2.new(1, 0, 0, 34)
+    saveRow.Parent = sSave
+    UI.order(saveRow)
+    local saveNow = UI.button(saveRow, "บันทึกทันที (Save Now)", THEME.on, function()
+        saveConfig(false)
+        logEvent("บันทึกค่า Config แล้ว")
+        if refreshUI then pcall(refreshUI) end
+    end, 34)
+    saveNow.Size = UDim2.new(1, 0, 1, 0)
+    local resetBtn = UI.button(sSave, "รีเซ็ตค่าเริ่มต้น (Reset Save)", THEME.danger, function()
+        resetSave()
+    end, 32)
+    UI.order(resetBtn)
+    local saveInfo = UI.label(sSave, "", 12, THEME.dim, false, true)
+    saveInfo.Size = UDim2.new(1, 0, 0, 0)
+    saveInfo.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(saveInfo)
+
+    local sStat = UI.section(page, "สรุปเซสชัน")
+    local statInfo = UI.label(sStat, "", 13, THEME.text, false, true)
+    statInfo.Size = UDim2.new(1, 0, 0, 0)
+    statInfo.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(statInfo)
+
+    table.insert(State.refreshers, function()
+        sellInfo.Text = "ปลอดภัย: ไม่ขาย Pets ที่อยู่ในกรง/สวมอยู่, Limited/GiantEggPet, Mutated (ถ้าเปิด) และ Giant ≥ เกณฑ์ • " .. tostring(SellRt.lastMsg)
+        saveInfo.Text = "ไฟล์: " .. SaveSys.file .. " • " .. tostring(SaveSys.lastMsg) ..
+            "\nสถานะขาย: " .. tostring(SellRt.lastMsg)
+        statInfo.Text = "ฟักไข่: " .. tostring(Stats.hatched) ..
+            " • ตัดต้นไม้: " .. tostring(Stats.chops) ..
+            " • โค่นแล้ว: " .. tostring(Stats.felled) ..
+            "\nขาย Pets: " .. tostring(Stats.sold) ..
+            " • รายได้ประมาณ: " .. prettyCash(Stats.earned) ..
+            " • อัปเกรด: " .. tostring(Stats.upgrades) ..
+            "\nเวลาทำงาน: " .. string.format("%02d:%02d", math.floor((os.clock() - Stats.started) / 60), math.floor((os.clock() - Stats.started) % 60))
+    end)
+end
+
+--============================ BUILD WARP TAB ============================
+local function buildWarpTab(page)
+    local note = UI.label(page, "วาร์ปด้วย CFrame แบบ zero-velocity (ยกตัว +" .. tostring(Config.Warp.OffsetY) .. " เหนือจุดหมาย) • คลิกแล้วไปทันที", 12, THEME.dim, false, true)
+    note.Size = UDim2.new(1, -8, 0, 0)
+    note.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(note)
+    for _, g in ipairs(WARPS) do
+        local sec = UI.section(page, g.title)
+        local entries = {}
+        for _, item in ipairs(g.items) do
+            table.insert(entries, {
+                text = item.name,
+                onClick = function() warpToItem(item, item.name) end,
+            })
+        end
+        UI.grid(sec, g.cols or 2, 34, entries)
+    end
+    local zsec = UI.section(page, "ทุกโซนต้นไม้ (อ่านพิกัดสดจาก TreeZones)")
+    local lobby = WS:FindFirstChild("Lobby")
+    local zf = lobby and lobby:FindFirstChild("TreeZones")
+    local zoneMap, nums = {}, {}
+    if zf then
+        for _, zc in ipairs(zf:GetChildren()) do
+            local zn = tonumber(string.match(zc.Name, "^Zone(%d+)$") or "")
+            if zn then zoneMap[zn] = zc; table.insert(nums, zn) end
+        end
+    end
+    table.sort(nums)
+    if #nums == 0 then
+        local l = UI.label(zsec, "ไม่พบโซนต้นไม้ในเซิร์ฟเวอร์นี้", 13, THEME.dim, false, true)
+        UI.order(l)
+    else
+        local entries = {}
+        for _, zn in ipairs(nums) do
+            local zinfo = TreesMod and TreesMod.Zones and TreesMod.Zones[zn]
+            local fruit = (zinfo and zinfo.Fruit) or (zoneMap[zn] and zoneMap[zn]:GetAttribute("Fruit"))
+            local label = "Z" .. tostring(zn) .. (fruit and (" • " .. tostring(fruit)) or "")
+            table.insert(entries, {
+                text = label,
+                onClick = function()
+                    warpToItem({ kind = "zone", zone = zn }, "โซน " .. tostring(zn) .. (fruit and (" " .. tostring(fruit)) or ""))
+                end,
+            })
+        end
+        local buttons = UI.grid(zsec, 4, 34, entries)
+        State.ui.zoneButtons = State.ui.zoneButtons or {}
+        for i, b in ipairs(buttons) do
+            table.insert(State.ui.zoneButtons, { btn = b, force = getRecommendedForce(nums[i]), zone = nums[i] })
+        end
+        local znote = UI.label(zsec, "สีสว่าง = Force ถึงโซนนั้นแล้ว • สีเข้ม = Force ยังไม่ถึง (วาร์ปเองได้ แต่ Auto-Farm จะไม่ไปฟาร์มโซนนั้น)", 12, THEME.dim, false, true)
+        znote.Size = UDim2.new(1, 0, 0, 0)
+        znote.AutomaticSize = Enum.AutomaticSize.Y
+        UI.order(znote)
+    end
+end
+
+--============================ BUILD ADDONS TAB ============================
+local function buildAddonsTab(page)
+    local sEsp = UI.section(page, "ESP (ไคลเอนต์เท่านั้น — ไม่ยิง Remote)")
+    UI.toggle(sEsp, "เปิด ESP (Highlight + Billboard)", function() return Config.Addons.ESP end, function(v)
+        Config.Addons.ESP = v
+        if not v then clearESP() end
+    end)
+    UI.toggle(sEsp, "แสดงเฉพาะเป้าหมายที่ Force ถึง", function() return Config.Addons.EspReachableOnly end, function(v) Config.Addons.EspReachableOnly = v end)
+    UI.toggle(sEsp, "แสดงต้นไม้", function() return Config.Addons.EspShowTrees end, function(v) Config.Addons.EspShowTrees = v end)
+    UI.toggle(sEsp, "แสดงไข่ใน Plot ตัวเอง", function() return Config.Addons.EspShowEggs end, function(v) Config.Addons.EspShowEggs = v end)
+    UI.toggle(sEsp, "แสดง Pets ในกรงตัวเอง", function() return Config.Addons.EspShowPets end, function(v) Config.Addons.EspShowPets = v end)
+    UI.textbox(sEsp, "กรองชื่อ ESP (เว้นว่าง = ทั้งหมด)",
+        function() return Config.Addons.EspName end,
+        function(v) Config.Addons.EspName = tostring(v or "") end)
+    UI.cycle(sEsp, "ระยะ ESP สูงสุด", { 200, 400, 600, 1000, 0 },
+        function() return Config.Addons.EspMaxDistance end,
+        function(v) Config.Addons.EspMaxDistance = v end,
+        function(v) return tonumber(v) == 0 and "ไม่จำกัด" or (tostring(v) .. "m") end)
+    local espInfo = UI.label(sEsp, "", 12, THEME.dim, false, true)
+    espInfo.Size = UDim2.new(1, 0, 0, 0)
+    espInfo.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(espInfo)
+
+    local sMove = UI.section(page, "การเคลื่อนที่ (ไคลเอนต์เท่านั้น — ไม่ยิง Remote)")
+    UI.toggle(sMove, "Noclip (คืนค่า CanCollide เมื่อปิด)", function() return Config.Addons.Noclip end, function(v)
+        setNoclip(v)
+    end)
+    UI.toggle(sMove, "Fast Run (ความเร็วเดิน)", function() return Config.Addons.FastRun end, function(v)
+        Config.Addons.FastRun = v
+        applyFastRun()
+    end)
+    UI.cycle(sMove, "ความเร็ว Fast Run", { 30, 45, 60, 90, 120 },
+        function() return Config.Addons.FastSpeed end,
+        function(v) Config.Addons.FastSpeed = v; applyFastRun() end,
+        function(v) return tostring(v) .. " studs/s" end)
+    UI.toggle(sMove, "High Jump (กระโดดสูง)", function() return Config.Addons.HighJump end, function(v)
+        Config.Addons.HighJump = v
+        applyHighJump()
+    end)
+    UI.cycle(sMove, "พลังกระโดด (JumpPower)", { 70, 95, 120, 160, 220 },
+        function() return Config.Addons.JumpPower end,
+        function(v) Config.Addons.JumpPower = v; applyHighJump() end,
+        function(v) return tostring(v) end)
+    UI.toggle(sMove, "Inf Jump (กระโดดกลางอากาศไม่จำกัด)", function() return Config.Addons.InfJump end, function(v) Config.Addons.InfJump = v end)
+    UI.toggle(sMove, "Fly (บินตามกล้อง)", function() return Config.Addons.Fly end, function(v)
+        setFly(v)
+    end)
+    UI.cycle(sMove, "ความเร็ว Fly", { 30, 60, 90, 140, 200 },
+        function() return Config.Addons.FlySpeed end,
+        function(v) Config.Addons.FlySpeed = v end,
+        function(v) return tostring(v) .. " studs/s" end)
+    UI.toggle(sMove, "Float (แท่นลอย)", function() return Config.Addons.Float end, function(v)
+        setFloat(v)
+    end)
+    UI.cycle(sMove, "ความเร็ว Float", { 15, 25, 40, 70, 100 },
+        function() return Config.Addons.FloatSpeed end,
+        function(v) Config.Addons.FloatSpeed = v end,
+        function(v) return tostring(v) .. " studs/s" end)
+    local moveInfo = UI.label(sMove, "", 12, THEME.dim, false, true)
+    moveInfo.Size = UDim2.new(1, 0, 0, 0)
+    moveInfo.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(moveInfo)
+
+    table.insert(State.refreshers, function()
+        local n = 0
+        for _ in pairs(State.espObjs) do n = n + 1 end
+        espInfo.Text = "ESP กำลังแสดง: " .. tostring(n) .. " เป้าหมาย • โหมด: " ..
+            (Config.Addons.EspReachableOnly and "เฉพาะที่ไปถึง" or "ทั้งหมด") ..
+            " • ตัวกรอง: " .. (Config.Addons.EspName ~= "" and Config.Addons.EspName or "ไม่มี")
+        moveInfo.Text = "Fly/Float: มือถือกดปุ่ม ▲▼ ที่ขอบจอ • PC ใช้ WASD + Space ขึ้น / LeftCtrl ลง (Fly) • " ..
+            "ค่า Fly/Float จะไม่ถูกเปิดอัตโนมัติจากเซฟ"
+    end)
+end
+
+--============================ BUILD MAIN HUB UI ============================
+local function buildMainUI()
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then
+        local ok, p = pcall(function() return LP:WaitForChild("PlayerGui", 10) end)
+        pg = ok and p or nil
+    end
+    if not pg then
+        warnThrottled("playergui", "ไม่พบ PlayerGui จึงสร้าง UI ไม่ได้")
+        return
+    end
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "EggHub_AllInOne"
+    gui.DisplayOrder = 100
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = false
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = pg
+    State.gui = gui
+
+    -- ปุ่มลอยเปิด/ปิด Hub (ลากได้)
+    local floatBtn = Instance.new("TextButton")
+    floatBtn.Name = "EggHub_FloatToggle"
+    floatBtn.AnchorPoint = Vector2.new(0, 0.5)
+    floatBtn.Position = UDim2.new(0, 14, 0.36, 0)
+    floatBtn.Size = UDim2.fromOffset(54, 54)
+    floatBtn.BackgroundColor3 = THEME.panel
+    floatBtn.BackgroundTransparency = 0.05
+    floatBtn.BorderSizePixel = 0
+    floatBtn.AutoButtonColor = true
+    floatBtn.Font = Enum.Font.GothamBold
+    floatBtn.Text = "⚙"
+    floatBtn.TextSize = 26
+    floatBtn.TextColor3 = THEME.accent
+    floatBtn.ZIndex = 60
+    floatBtn.Parent = gui
+    UI.corner(floatBtn, 27)
+    UI.stroke(floatBtn, THEME.accent, 2, 0.25)
+
+    -- หน้าต่างหลัก
+    local main = Instance.new("Frame")
+    main.Name = "EggHub_Main"
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.new(0.5, 0, 0.5, 0)
+    main.Size = UDim2.fromOffset(640, 440)
+    main.BackgroundColor3 = THEME.bg
+    main.BackgroundTransparency = 0.02
+    main.BorderSizePixel = 0
+    main.ClipsDescendants = true
+    main.Visible = false
+    main.Parent = gui
+    UI.corner(main, 14)
+    UI.stroke(main, THEME.accent, 1.5, 0.5)
+    UI.scale(main, 640, 440, 0.55)
+
+    local dragArea = Instance.new("Frame")
+    dragArea.Name = "DragArea"
+    dragArea.Active = true
+    dragArea.BackgroundTransparency = 1
+    dragArea.Size = UDim2.new(1, -188, 0, 46)
+    dragArea.Parent = main
+    local title = UI.label(dragArea, "⚙ EggGame Hub • All-in-One", 17, THEME.text, true)
+    title.Size = UDim2.new(1, -12, 0, 24)
+    title.Position = UDim2.new(0, 14, 0, 3)
+    local sub = UI.label(dragArea, "PlaceId 86473586185495 • ฟาร์ม / วาร์ป / เสริม", 12, THEME.dim, false)
+    sub.Size = UDim2.new(1, -12, 0, 16)
+    sub.Position = UDim2.new(0, 14, 0, 25)
+    UI.makeDrag(dragArea, main)
+
+    local statusBtn = UI.button(main, "📊", THEME.btn, nil, 30)
+    statusBtn.Size = UDim2.fromOffset(40, 30)
+    statusBtn.AnchorPoint = Vector2.new(1, 0)
+    statusBtn.Position = UDim2.new(1, -142, 0, 8)
+    local minBtn = UI.button(main, "–", THEME.btn, nil, 30)
+    minBtn.Size = UDim2.fromOffset(40, 30)
+    minBtn.AnchorPoint = Vector2.new(1, 0)
+    minBtn.Position = UDim2.new(1, -96, 0, 8)
+    local closeBtn = UI.button(main, "✕", THEME.danger, nil, 30)
+    closeBtn.Size = UDim2.fromOffset(40, 30)
+    closeBtn.AnchorPoint = Vector2.new(1, 0)
+    closeBtn.Position = UDim2.new(1, -50, 0, 8)
+
+    local tabBar = Instance.new("Frame")
+    tabBar.Name = "Tabs"
+    tabBar.BackgroundTransparency = 1
+    tabBar.Position = UDim2.new(0, 10, 0, 50)
+    tabBar.Size = UDim2.new(1, -20, 0, 36)
+    tabBar.Parent = main
+    local tabLay = Instance.new("UIListLayout")
+    tabLay.FillDirection = Enum.FillDirection.Horizontal
+    tabLay.SortOrder = Enum.SortOrder.LayoutOrder
+    tabLay.Padding = UDim.new(0, 6)
+    tabLay.Parent = tabBar
+
+    local content = Instance.new("Frame")
+    content.Name = "Content"
+    content.BackgroundTransparency = 1
+    content.Position = UDim2.new(0, 0, 0, 94)
+    content.Size = UDim2.new(1, 0, 1, -94)
+    content.ClipsDescendants = true
+    content.Parent = main
+
+    local tabKeys = { "farm", "warp", "addons" }
+    local tabLabels = { farm = "🌱 ฟาร์ม", warp = "🧭 วาร์ป", addons = "✨ เสริม" }
+    State.ui.tabButtons = {}
+    State.ui.tabPages = {}
+    for i, key in ipairs(tabKeys) do
+        local b = UI.button(tabBar, tabLabels[key], THEME.panel, function() end, 34)
+        b.Size = UDim2.new(1 / 3, -4, 1, 0)
+        b.LayoutOrder = i
+        b.TextSize = 15
+        State.ui.tabButtons[key] = b
+    end
+    local farmPage = UI.tabPage(content, "FarmPage")
+    local warpPage = UI.tabPage(content, "WarpPage")
+    local addonsPage = UI.tabPage(content, "AddonsPage")
+    State.ui.tabPages.farm = farmPage
+    State.ui.tabPages.warp = warpPage
+    State.ui.tabPages.addons = addonsPage
+    buildFarmTab(farmPage)
+    buildWarpTab(warpPage)
+    buildAddonsTab(addonsPage)
+
+    local function selectTab(name)
+        if not State.ui.tabPages[name] then return end
+        State.ui.currentTab = name
+        for k, page in pairs(State.ui.tabPages) do page.Visible = (k == name) end
+        for k, b in pairs(State.ui.tabButtons) do
+            local active = (k == name)
+            b.BackgroundColor3 = active and THEME.btnHi or THEME.panel
+            b.TextColor3 = active and THEME.text or THEME.dim
+        end
+    end
+    State.ui.selectTab = selectTab
+    for _, key in ipairs(tabKeys) do
+        addConn(State.ui.tabButtons[key].Activated, function() selectTab(key) end)
+    end
+    selectTab("farm")
+
+    local function setMinimized(min)
+        State.ui.minimized = min and true or false
+        tabBar.Visible = not State.ui.minimized
+        content.Visible = not State.ui.minimized
+        main.Size = State.ui.minimized and UDim2.fromOffset(640, 46) or UDim2.fromOffset(640, 440)
+        minBtn.Text = State.ui.minimized and "▢" or "–"
+    end
+    State.ui.setMinimized = setMinimized
+    addConn(minBtn.Activated, function() setMinimized(not State.ui.minimized) end)
+    addConn(closeBtn.Activated, function() pcall(cleanupAll) end)
+
+    local function setStatusVisible(v)
+        State.statusVisible = v and true or false
+        Config.UI.StatusVisible = State.statusVisible
+        if State.statusGui then State.statusGui.Visible = State.statusVisible end
+        statusBtn.BackgroundColor3 = State.statusVisible and THEME.on or THEME.btn
+        if State.statusVisible then
+            State.lastStatus = 0
+            if updateStatus then pcall(updateStatus, true) end
+        end
+    end
+    State.ui.setStatusVisible = setStatusVisible
+    addConn(statusBtn.Activated, function() setStatusVisible(not State.statusVisible) end)
+
+    UI.makeDrag(floatBtn, floatBtn, function()
+        local show = not main.Visible
+        main.Visible = show
+        if show then
+            if refreshUI then pcall(refreshUI) end
+        end
+    end)
+    State.ui.floatBtn = floatBtn
+    State.ui.main = main
+    State.ui.content = content
+    State.ui.tabBar = tabBar
+    State.ui.statusBtn = statusBtn
+    State.ui.minBtn = minBtn
+    State.ui.closeBtn = closeBtn
+    State.ui.gui = gui
+
+    -- ปุ่มควบคุมขึ้น/ลงสำหรับ Fly / Float บนมือถือ
+    local move = Instance.new("Frame")
+    move.Name = "EggHub_MoveControls"
+    move.AnchorPoint = Vector2.new(1, 1)
+    move.Position = UDim2.new(1, -18, 1, -96)
+    move.Size = UDim2.fromOffset(166, 112)
+    move.BackgroundColor3 = THEME.panel
+    move.BackgroundTransparency = 0.06
+    move.BorderSizePixel = 0
+    move.Visible = false
+    move.ZIndex = 55
+    move.Parent = gui
+    UI.corner(move, 14)
+    UI.stroke(move, THEME.accent, 1.5, 0.35)
+    local mTitle = UI.label(move, "Fly / Float", 12, THEME.dim, true, false, Enum.TextXAlignment.Center)
+    mTitle.Size = UDim2.new(1, 0, 0, 20)
+    mTitle.Position = UDim2.new(0, 0, 0, 5)
+    local upBtn = UI.button(move, "▲ ขึ้น", THEME.btnHi, nil, 44)
+    upBtn.Size = UDim2.fromOffset(68, 44)
+    upBtn.Position = UDim2.new(0, 10, 0, 50)
+    local downBtn = UI.button(move, "▼ ลง", THEME.btn, nil, 44)
+    downBtn.Size = UDim2.fromOffset(68, 44)
+    downBtn.AnchorPoint = Vector2.new(1, 0)
+    downBtn.Position = UDim2.new(1, -10, 0, 50)
+    local function bindHold(btn, flag)
+        addConn(btn.InputBegan, function(input)
+            local t = input.UserInputType
+            if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+                State[flag] = true
+            end
+        end)
+        addConn(btn.InputEnded, function(input)
+            local t = input.UserInputType
+            if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch then
+                State[flag] = false
+            end
+        end)
+    end
+    bindHold(upBtn, "upHeld")
+    bindHold(downBtn, "downHeld")
+    State.moveGui = move
+    State.ui.moveGui = move
+end
+
+--============================ BUILD STATUS WINDOW ============================
+local function buildStatusUI(gui)
+    if not gui then return end
+    local status = Instance.new("Frame")
+    status.Name = "EggHub_Status"
+    status.AnchorPoint = Vector2.new(1, 0)
+    status.Position = UDim2.new(1, -18, 0, 72)
+    status.Size = UDim2.fromOffset(390, 470)
+    status.BackgroundColor3 = THEME.bg
+    status.BackgroundTransparency = 0.02
+    status.BorderSizePixel = 0
+    status.ClipsDescendants = true
+    status.Visible = false
+    status.ZIndex = 5
+    status.Parent = gui
+    UI.corner(status, 14)
+    UI.stroke(status, THEME.accent2, 1.5, 0.45)
+    UI.scale(status, 390, 470, 0.55)
+    State.statusGui = status
+    State.ui.status = status
+
+    local drag = Instance.new("Frame")
+    drag.Name = "StatusDrag"
+    drag.Active = true
+    drag.BackgroundTransparency = 1
+    drag.Size = UDim2.new(1, -54, 0, 46)
+    drag.Parent = status
+    local stTitle = UI.label(drag, "📊 สถานะเรียลไทม์", 16, THEME.text, true)
+    stTitle.Size = UDim2.new(1, -12, 0, 22)
+    stTitle.Position = UDim2.new(0, 12, 0, 3)
+    local stSub = UI.label(drag, "อัปเดตเฉพาะตอนเปิดหน้าต่างนี้", 11, THEME.dim, false)
+    stSub.Size = UDim2.new(1, -12, 0, 15)
+    stSub.Position = UDim2.new(0, 12, 0, 24)
+    UI.makeDrag(drag, status)
+    local hideBtn = UI.button(status, "–", THEME.btn, function()
+        if State.ui.setStatusVisible then State.ui.setStatusVisible(false) end
+    end, 28)
+    hideBtn.Size = UDim2.fromOffset(36, 28)
+    hideBtn.AnchorPoint = Vector2.new(1, 0)
+    hideBtn.Position = UDim2.new(1, -10, 0, 8)
+
+    local stTabs = Instance.new("Frame")
+    stTabs.Name = "StatusTabs"
+    stTabs.BackgroundTransparency = 1
+    stTabs.Position = UDim2.new(0, 10, 0, 50)
+    stTabs.Size = UDim2.new(1, -20, 0, 34)
+    stTabs.Parent = status
+    local stLay = Instance.new("UIListLayout")
+    stLay.FillDirection = Enum.FillDirection.Horizontal
+    stLay.SortOrder = Enum.SortOrder.LayoutOrder
+    stLay.Padding = UDim.new(0, 6)
+    stLay.Parent = stTabs
+
+    local stContent = Instance.new("Frame")
+    stContent.Name = "StatusContent"
+    stContent.BackgroundTransparency = 1
+    stContent.Position = UDim2.new(0, 0, 0, 88)
+    stContent.Size = UDim2.new(1, 0, 1, -88)
+    stContent.ClipsDescendants = true
+    stContent.Parent = status
+
+    State.ui.statusTabButtons = {}
+    State.ui.statusPages = {}
+    State.ui.statLabels = {}
+    State.ui.zoneRows = {}
+
+    local pagePlayer = UI.tabPage(stContent, "StatusPlayer")
+    local pageLatest = UI.tabPage(stContent, "StatusLatest")
+    local pageZones = UI.tabPage(stContent, "StatusZones")
+    State.ui.statusPages.player = pagePlayer
+    State.ui.statusPages.latest = pageLatest
+    State.ui.statusPages.zones = pageZones
+
+    local stKeys = { "player", "latest", "zones" }
+    local stLabels = { player = "ผู้เล่น", latest = "ล่าสุด", zones = "โซน" }
+    for i, key in ipairs(stKeys) do
+        local b = UI.button(stTabs, stLabels[key], THEME.panel, function() end, 32)
+        b.Size = UDim2.new(1 / 3, -4, 1, 0)
+        b.LayoutOrder = i
+        b.TextSize = 14
+        State.ui.statusTabButtons[key] = b
+    end
+
+    local function selectStatusTab(name)
+        if not State.ui.statusPages[name] then return end
+        State.statusTab = name
+        for k, page in pairs(State.ui.statusPages) do page.Visible = (k == name) end
+        for k, b in pairs(State.ui.statusTabButtons) do
+            local active = (k == name)
+            b.BackgroundColor3 = active and THEME.btnHi or THEME.panel
+            b.TextColor3 = active and THEME.text or THEME.dim
+        end
+        State.lastStatus = 0
+        if updateStatus then pcall(updateStatus, true) end
+    end
+    State.ui.selectStatusTab = selectStatusTab
+    for _, key in ipairs(stKeys) do
+        addConn(State.ui.statusTabButtons[key].Activated, function() selectStatusTab(key) end)
+    end
+    selectStatusTab("player")
+
+    -- ===== หน้า 1: ผู้เล่น (Attribute ตรงก่อน) =====
+    local function readAttr(key)
+        local ok, v = pcall(function() return LP:GetAttribute(key) end)
+        if ok then return v end
+        return nil
+    end
+    local function leaderstatNumber(name)
+        local ok, n = pcall(function()
+            local ls = LP:FindFirstChild("leaderstats")
+            local v = ls and ls:FindFirstChild(name)
+            if v then return tonumber(tostring(v.Value):match("[%d%.]+")) end
+            return nil
+        end)
+        return ok and n or nil
+    end
+    local sPlayer = UI.section(pagePlayer, "ค่าผู้เล่น (Attribute ตรง → Module/leaderstats)")
+    local statDefs = {
+        { key = "Cash", label = "Cash", get = function() return getCash() end, fmt = function(v) return prettyCash(v) end },
+        { key = "Force", label = "Force (Attribute)", get = function()
+            local f = readAttr("Force")
+            if type(f) == "number" then return f end
+            return leaderstatNumber("Force")
+        end, fmt = function(v) return pretty(v) end },
+        { key = "IncomePerSecond", label = "รายได้/วิ (IncomePerSecond)", get = function() return readAttr("IncomePerSecond") end, fmt = function(v) return pretty(v) end },
+        { key = "PackIncomePerSecond", label = "รายได้ Pack/วิ", get = function() return readAttr("PackIncomePerSecond") end, fmt = function(v) return pretty(v) end },
+        { key = "TrainingLevel", label = "Training Level", get = function() return readAttr("TrainingLevel") end, fmt = function(v) return tostring(v) end },
+        { key = "AxeLevel", label = "Axe Level", get = function() return readAttr("AxeLevel") end, fmt = function(v) return tostring(v) end },
+        { key = "AxeBonus", label = "Axe Bonus", get = function() return readAttr("AxeBonus") end, fmt = function(v) return "x" .. pretty(v) end },
+        { key = "XPBoost", label = "XP Boost", get = function() return readAttr("XPBoost") end, fmt = function(v) return "x" .. pretty(v) end },
+        { key = "ForceBoost", label = "Force Boost", get = function() return readAttr("ForceBoost") end, fmt = function(v) return "x" .. pretty(v) end },
+        { key = "PenLimit", label = "Pen Limit", get = function() return readAttr("PenLimit") end, fmt = function(v) return tostring(v) end },
+        { key = "PlotId", label = "Plot ID", get = function() return readAttr("PlotId") end, fmt = function(v) return tostring(v) end },
+        { key = "Hatched", label = "ฟักแล้ว (Hatched)", get = function() return readAttr("Hatched") end, fmt = function(v) return tostring(v) end },
+        { key = "StealShield", label = "Steal Shield", get = function() return readAttr("StealShield") end, fmt = function(v) return tostring(v) end },
+        { key = "CashEarned", label = "CashEarned", get = function() return readAttr("CashEarned") end, fmt = function(v) return prettyCash(v) end },
+    }
+    State.ui.statDefs = statDefs
+    for _, def in ipairs(statDefs) do
+        local row = UI.row(sPlayer, 30, false)
+        UI.order(row)
+        UI.pad(row, 0, 0, 10, 10)
+        local kL = UI.label(row, def.label, 13, THEME.dim, false, false)
+        kL.Size = UDim2.new(0.58, -4, 1, 0)
+        local vL = UI.label(row, "—", 13, THEME.text, true, false, Enum.TextXAlignment.Right)
+        vL.Size = UDim2.new(0.42, 0, 1, 0)
+        vL.Position = UDim2.new(0.58, 0, 0, 0)
+        State.ui.statLabels[def.key] = vL
+    end
+
+    -- ===== หน้า 2: ล่าสุด =====
+    local sDrop = UI.section(pageLatest, "ดรอป / เหตุการณ์ล่าสุด")
+    local latestDrop = UI.label(sDrop, "—", 15, THEME.accent2, true, true)
+    latestDrop.Size = UDim2.new(1, 0, 0, 0)
+    latestDrop.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(latestDrop)
+    local sCount = UI.section(pageLatest, "ตัวนับเซสชัน")
+    local latestCounters = UI.label(sCount, "", 13, THEME.text, false, true)
+    latestCounters.Size = UDim2.new(1, 0, 0, 0)
+    latestCounters.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(latestCounters)
+    local sSell = UI.section(pageLatest, "Auto-Sell ล่าสุด")
+    local latestSell = UI.label(sSell, "—", 13, THEME.dim, false, true)
+    latestSell.Size = UDim2.new(1, 0, 0, 0)
+    latestSell.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(latestSell)
+    local sHist = UI.section(pageLatest, "ประวัติย่อ (ล่าสุดก่อน)")
+    local historyLabel = UI.label(sHist, "—", 12, THEME.dim, false, true)
+    historyLabel.Size = UDim2.new(1, 0, 0, 0)
+    historyLabel.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(historyLabel)
+    State.ui.latestDrop = latestDrop
+    State.ui.latestCounters = latestCounters
+    State.ui.latestSell = latestSell
+    State.ui.historyLabel = historyLabel
+
+    -- ===== หน้า 3: โซนสด (สูง → ต่ำ) =====
+    local zSec = UI.section(pageZones, "โซนต้นไม้สด (สูง → ต่ำ)")
+    local zNote = UI.label(zSec, "นับเฉพาะต้นที่ยืนอยู่ • ราคาประเมินจาก Config.fruit × Mutation • ป้ายเขียว = Force ถึง", 12, THEME.dim, false, true)
+    zNote.Size = UDim2.new(1, 0, 0, 0)
+    zNote.AutomaticSize = Enum.AutomaticSize.Y
+    UI.order(zNote)
+    local lobby = WS:FindFirstChild("Lobby")
+    local zf = lobby and lobby:FindFirstChild("TreeZones")
+    local nums = {}
+    if zf then
+        for _, zc in ipairs(zf:GetChildren()) do
+            local zn = tonumber(string.match(zc.Name, "^Zone(%d+)$") or "")
+            if zn then table.insert(nums, zn) end
+        end
+    end
+    table.sort(nums, function(a, b) return a > b end)
+    State.ui.zoneOrder = nums
+    if #nums == 0 then
+        local l = UI.label(zSec, "ไม่พบโซนต้นไม้ในเซิร์ฟเวอร์นี้", 13, THEME.dim, false, true)
+        UI.order(l)
+    else
+        for _, zn in ipairs(nums) do
+            local row = UI.row(zSec, 64, false)
+            UI.order(row)
+            UI.pad(row, 0, 0, 10, 10)
+            local nameL = UI.label(row, "Z" .. zn, 14, THEME.text, true, false)
+            nameL.Size = UDim2.new(0.6, -4, 0, 22)
+            nameL.Position = UDim2.new(0, 0, 0, 4)
+            nameL.TextTruncate = Enum.TextTruncate.AtEnd
+            local badge = UI.label(row, "—", 12, THEME.accent2, true, false, Enum.TextXAlignment.Right)
+            badge.Size = UDim2.new(0.4, 0, 0, 22)
+            badge.Position = UDim2.new(0.6, 0, 0, 4)
+            badge.TextTruncate = Enum.TextTruncate.AtEnd
+            local bestL = UI.label(row, "ดีที่สุด: —", 12, THEME.dim, false, false)
+            bestL.Size = UDim2.new(1, 0, 0, 17)
+            bestL.Position = UDim2.new(0, 0, 0, 26)
+            bestL.TextTruncate = Enum.TextTruncate.AtEnd
+            local rareL = UI.label(row, "หายากสุด: —", 12, THEME.dim, false, false)
+            rareL.Size = UDim2.new(1, 0, 0, 17)
+            rareL.Position = UDim2.new(0, 0, 0, 44)
+            rareL.TextTruncate = Enum.TextTruncate.AtEnd
+            State.ui.zoneRows[zn] = { region = row, nameL = nameL, badge = badge, bestL = bestL, rareL = rareL }
+        end
+    end
+end
+
+--============================ REFRESH / LIVE STATUS ============================
+local function fruitPrice(name)
+    if Cfg and type(Cfg.fruit) == "function" and name then
+        local ok, res = pcall(Cfg.fruit, name)
+        if ok and type(res) == "table" and type(res.Price) == "number" then return res.Price end
+    end
+    return 0
+end
+
+local function mutationMultiplier(name)
+    if Cfg and type(Cfg.fruitPriceMultiplier) == "function" then
+        local ok, m = pcall(Cfg.fruitPriceMultiplier, name or "Normal")
+        if ok and type(m) == "number" and m > 0 then return m end
+    end
+    return 1
+end
+
+refreshUI = function()
+    if not State.alive then return end
+    for _, fn in ipairs(State.refreshers) do
+        local ok, err = pcall(fn)
+        if not ok then warnThrottled("refreshUI", "refresher error: " .. tostring(err)) end
+    end
+    local reach = getForce() * math.clamp(Config.Farm.ReachFactor, 0.1, 1)
+    if State.ui.zoneButtons then
+        for _, zb in ipairs(State.ui.zoneButtons) do
+            if zb.btn and zb.btn.Parent then
+                local ok = zb.force <= reach
+                zb.btn.BackgroundColor3 = ok and THEME.btnHi or THEME.locked
+                zb.btn.TextColor3 = ok and THEME.text or THEME.dim
+            end
+        end
+    end
+    if updateStatus then pcall(updateStatus, false) end
+end
+
+updateStatus = function(force)
+    if not State.alive then return end
+    local status = State.statusGui
+    if not State.statusVisible or not status or not status.Visible then return end
+    local now = os.clock()
+    if not force and now - State.lastStatus < 0.4 then return end
+    State.lastStatus = now
+    local tab = State.statusTab or "player"
+    if tab == "player" then
+        for _, def in ipairs(State.ui.statDefs or {}) do
+            local ok, val = pcall(def.get)
+            local text = "—"
+            if ok and val ~= nil then
+                local okF, res = pcall(def.fmt, val)
+                if okF then text = tostring(res) end
+            end
+            local lbl = State.ui.statLabels[def.key]
+            if lbl then lbl.Text = text end
+        end
+    elseif tab == "latest" then
+        if State.ui.latestDrop then State.ui.latestDrop.Text = tostring(Stats.lastDrop) end
+        if State.ui.latestCounters then
+            local runSec = math.max(0, math.floor(os.clock() - Stats.started))
+            State.ui.latestCounters.Text =
+                "ฟักไข่: " .. tostring(Stats.hatched) ..
+                " • ตัดต้นไม้: " .. tostring(Stats.chops) ..
+                " • โค่นแล้ว: " .. tostring(Stats.felled) ..
+                "\nขาย Pets: " .. tostring(Stats.sold) ..
+                " • รายได้ประมาณ: " .. prettyCash(Stats.earned) ..
+                " • อัปเกรด: " .. tostring(Stats.upgrades) ..
+                "\nเวลาทำงาน: " .. string.format("%02d:%02d", math.floor(runSec / 60), runSec % 60)
+        end
+        if State.ui.latestSell then State.ui.latestSell.Text = tostring(SellRt.lastMsg) end
+        if State.ui.historyLabel then
+            State.ui.historyLabel.Text = #Stats.history > 0 and table.concat(Stats.history, "\n") or "—"
+        end
+    elseif tab == "zones" then
+        local forceNow = getForce() * math.clamp(Config.Farm.ReachFactor, 0.1, 1)
+        local lobby = WS:FindFirstChild("Lobby")
+        local zf = lobby and lobby:FindFirstChild("TreeZones")
+        if not zf then return end
+        local live = {}
+        for _, zc in ipairs(zf:GetChildren()) do
+            local zn = tonumber(string.match(zc.Name, "^Zone(%d+)$") or "")
+            if zn then
+                local zinfo = TreesMod and TreesMod.Zones and TreesMod.Zones[zn]
+                local fruit = (zinfo and zinfo.Fruit) or zc:GetAttribute("Fruit") or "?"
+                local basePrice = fruitPrice(fruit)
+                local count, bestScore, bestName = 0, -1, nil
+                local rareScore, rareName, rareMult = -1, nil, 1
+                local tf = zc:FindFirstChild("Trees")
+                if tf then
+                    for _, model in ipairs(tf:GetChildren()) do
+                        if model:IsA("Model") then
+                            local st = model:GetAttribute("State")
+                            local hp = model:GetAttribute("Health")
+                            local only = model:GetAttribute("OnlyFor")
+                            if (st == nil or st == "Standing") and (hp == nil or hp > 0)
+                                and (only == nil or only == LP.UserId) then
+                                count = count + 1
+                                local mut = tostring(model:GetAttribute("Mutation") or "Normal")
+                                local giant = tonumber(model:GetAttribute("Giant")) or 0
+                                local mult = mutationMultiplier(mut)
+                                local score = basePrice * mult * (1 + giant / 100)
+                                local label = tostring(fruit)
+                                if mut ~= "Normal" then label = label .. " [" .. mut .. "]" end
+                                if giant > 0 then label = label .. " G" .. tostring(giant) end
+                                if score > bestScore then
+                                    bestScore = score
+                                    bestName = label
+                                end
+                                local rScore = mult * 10000 + giant
+                                if rScore > rareScore then
+                                    rareScore = rScore
+                                    rareName = label
+                                    rareMult = mult
+                                end
+                            end
+                        end
+                    end
+                end
+                local rec = getRecommendedForce(zn)
+                live[zn] = {
+                    count = count,
+                    reachable = rec <= forceNow,
+                    rec = rec,
+                    title = (zinfo and zinfo.Name) or tostring(fruit),
+                    bestName = bestName,
+                    bestScore = bestScore,
+                    rareName = rareName,
+                    rareMult = rareMult,
+                }
+            end
+        end
+        for _, zn in ipairs(State.ui.zoneOrder or {}) do
+            local row = State.ui.zoneRows[zn]
+            local info = live[zn]
+            if row and info then
+                row.nameL.Text = "Z" .. tostring(zn) .. " • " .. tostring(info.title) .. " (" .. tostring(info.count) .. " ต้น)"
+                if info.count == 0 then
+                    row.badge.Text = "ไม่มีต้นไม้"
+                    row.badge.TextColor3 = THEME.dim
+                elseif info.reachable then
+                    row.badge.Text = "✓ Force ถึง"
+                    row.badge.TextColor3 = THEME.accent2
+                else
+                    row.badge.Text = "✗ ต้อง " .. pretty(info.rec)
+                    row.badge.TextColor3 = THEME.warn
+                end
+                if info.count > 0 and info.bestName then
+                    row.bestL.Text = "ดีที่สุด: " .. tostring(info.bestName) .. " ≈ " .. prettyCash(info.bestScore)
+                    row.rareL.Text = string.format("หายากสุด: %s (x%.1f)", tostring(info.rareName or "—"), tonumber(info.rareMult) or 1)
+                else
+                    row.bestL.Text = "ดีที่สุด: —"
+                    row.rareL.Text = "หายากสุด: —"
+                end
+            end
+        end
+    end
+end
+
+--============================ CLEANUP ============================
+cleanupAll = function()
+    if not State.alive then return end
+    State.alive = false
+    if Config.Farm.SaveAuto then pcall(saveConfig, true) end
+    for _, c in ipairs(Conn) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(Conn)
+    pcall(setFly, false)
+    pcall(setFloat, false)
+    Config.Addons.Noclip = false
+    pcall(setNoclip, false)
+    Config.Addons.FastRun = false
+    pcall(applyFastRun)
+    Config.Addons.HighJump = false
+    pcall(applyHighJump)
+    for hum, rec in pairs(Move.origHum) do
+        pcall(function()
+            if hum and hum.Parent then
+                if rec.ws ~= nil then hum.WalkSpeed = rec.ws end
+                if rec.jump ~= nil then
+                    hum.UseJumpPower = rec.jump.useJP
+                    hum.JumpPower = rec.jump.jp
+                    hum.JumpHeight = rec.jump.jh
+                end
+            end
+        end)
+        rec.ws = nil
+        rec.jump = nil
+    end
+    if State.floatPart then
+        pcall(function() State.floatPart:Destroy() end)
+        State.floatPart = nil
+    end
+    clearESP()
+    if State.gui then
+        pcall(function() State.gui:Destroy() end)
+        State.gui = nil
+    end
+    State.statusGui = nil
+    State.moveGui = nil
+    State.statusVisible = false
+    Config.UI.StatusVisible = false
+    State.ui = {}
+    if GENV.EggHubCleanup == cleanupAll then GENV.EggHubCleanup = nil end
+    GENV.EggHub = nil
+    print("[EggHub] ปิด Hub และคืนค่า WalkSpeed / JumpPower / CanCollide / PlatformStand แล้ว")
+end
+
+--============================ START HUB ============================
+local function startHub()
+    local loaded = false
+    pcall(function() loaded = loadConfig() end)
+    -- ห้ามเปิด Fly / Float อัตโนมัติจากเซฟเด็ดขาด
+    Config.Addons.Fly = false
+    Config.Addons.Float = false
+    buildMainUI()
+    if State.gui then buildStatusUI(State.gui) end
+    if not State.gui then
+        warnThrottled("ui", "สร้าง UI ไม่สำเร็จ")
+        return
+    end
+
+    addConn(LP.CharacterAdded, function()
+        local wasFly, wasFloat = State.flyActive, State.floatActive
+        if wasFly then
+            State.flyActive = false
+            State.flyOrig = nil
+            State.flyPos = nil
+        end
+        if wasFloat then
+            State.floatActive = false
+            State.floatOrig = nil
+            State.floatY = nil
+            if State.floatPart then
+                pcall(function() State.floatPart:Destroy() end)
+                State.floatPart = nil
+            end
+        end
+        task.defer(function()
+            task.wait(0.8)
+            if not State.alive then return end
+            pcall(applyFastRun)
+            pcall(applyHighJump)
+            if wasFly and Config.Addons.Fly then pcall(setFly, true) end
+            if wasFloat and Config.Addons.Float then pcall(setFloat, true) end
+            if refreshUI then pcall(refreshUI) end
+        end)
+    end)
+
+    addConn(UIS.JumpRequest, function()
+        if not State.alive or not Config.Addons.InfJump then return end
+        local hrp, hum = getHRP()
+        if not hum or hum.Health <= 0 then return end
+        pcall(function()
+            if hum.FloorMaterial ~= Enum.Material.Air then
+                hum:ChangeState(Enum.HumanoidStateType.Jumping)
+            elseif hrp then
+                local jp = tonumber(hum.JumpPower) or 50
+                if jp < 50 then jp = 50 end
+                hrp.AssemblyLinearVelocity = Vector3.new(hrp.AssemblyLinearVelocity.X, jp, hrp.AssemblyLinearVelocity.Z)
+            end
+        end)
+    end)
+
+    addConn(LP.Idled, function()
+        if not Config.Farm.AntiAFK then return end
+        local ok, err = pcall(function()
+            local vu = game:GetService("VirtualUser")
+            vu:CaptureController()
+            vu:ClickButton1(Vector2.new(0, 0))
+        end)
+        if not ok then warnThrottled("antiafk", "Anti-AFK ไม่สำเร็จ: " .. tostring(err)) end
+    end)
+
+    addConn(RunService.Heartbeat, function(dt)
+        if not State.alive then return end
+        local okM, errM = pcall(updateMovement, dt)
+        if not okM then warnThrottled("updateMovement", tostring(errM)) end
+        local now = os.clock()
+        if now - State.lastEsp >= 0.4 then
+            State.lastEsp = now
+            local okE, errE = pcall(updateESP)
+            if not okE then warnThrottled("updateESP", tostring(errE)) end
+        end
+        local okF, errF = pcall(updateFarm)
+        if not okF then warnThrottled("updateFarm", tostring(errF)) end
+        if State.statusVisible and now - State.lastStatus >= 0.4 then
+            local okS, errS = pcall(updateStatus, false)
+            if not okS then warnThrottled("updateStatus", tostring(errS)) end
+        end
+        if State.ui.main and State.ui.main.Visible and now - (State.lastUiRefresh or 0) >= 0.5 then
+            State.lastUiRefresh = now
+            pcall(refreshUI)
+        end
+        if Config.Farm.SaveAuto and now >= SaveSys.autoNext then
+            SaveSys.autoNext = now + math.max(5, tonumber(Config.UI.AutoSaveInterval) or 15)
+            pcall(saveConfig, true)
+        end
+        if State.moveGui then
+            local show = State.flyActive or State.floatActive
+            if State.moveGui.Visible ~= show then State.moveGui.Visible = show end
+        end
+    end)
+
+    SaveSys.autoNext = os.clock() + math.max(5, tonumber(Config.UI.AutoSaveInterval) or 15)
+    SaveSys.lastMsg = loaded and "โหลดค่าเซ็ฟเดิมแล้ว" or "ยังไม่บันทึก"
+    if Config.Addons.Noclip then setNoclip(true) end
+    if Config.Addons.FastRun then pcall(applyFastRun) end
+    if Config.Addons.HighJump then pcall(applyHighJump) end
+    refreshUI()
+    if Config.UI.StatusVisible and State.ui.setStatusVisible then
+        State.ui.setStatusVisible(true)
+    end
+    GENV.EggHub = {
+        Config = Config,
+        State = State,
+        Stats = Stats,
+        cleanup = cleanupAll,
+        refreshUI = function() refreshUI() end,
+    }
+    print("[EggHub] โหลดสำเร็จ • PlaceId " .. tostring(game.PlaceId) .. " • กดปุ่ม ⚙ เพื่อเปิด-ปิด")
+end
+
+GENV.EggHubCleanup = cleanupAll
+local okInit, errInit = pcall(startHub)
+if not okInit then
+    warn("[EggHub] เริ่มต้นไม่สำเร็จ: " .. tostring(errInit))
+end
